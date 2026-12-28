@@ -152,6 +152,7 @@
 			#interrupt-cells = <2>;
 		};
 
+/*
 		spi0: spi@900000 {
 			compatible = "arm,pl022", "arm,primecell";
 			reg = <0x0 0x00900000 0x0 0x1000>;
@@ -202,7 +203,7 @@
 					};
 				};
 			};
-		};
+		}; */
 	};
 
 	gpio-keys {

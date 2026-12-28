@@ -28,23 +28,488 @@
 #include "hw/intc/arm_gicv3_common.h"
 #include "net/net.h"
 
-#include <errno.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
+/************************************************************
+--------------------- Sysctl Device -------------------------
+************************************************************/
+#define TYPE_PZX_SYSCTL "pzx-sysctl"
+OBJECT_DECLARE_SIMPLE_TYPE(PzxSysctlState, PZX_SYSCTL)
 
-//#define pzxdebug(fmt, ...) qemu_log("[pzx] " fmt, ##__VA_ARGS__)
-#define pzxdebug(fmt, ...)
+struct PzxSysctlState {
+    SysBusDevice parent;
+    MemoryRegion iomem;
+};
 
-#define MAX_CPUS 4
-#define SPI0_SOCK_PATH "/tmp/spi0.sock"
-#define UDS_TIMEOUT_VAL 3000
+static uint64_t pzx_sysctl_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0xffffffffffffffff;
+}
 
-#define TYPE_PZX_MACHINE MACHINE_TYPE_NAME("pzx")
-OBJECT_DECLARE_SIMPLE_TYPE(PzxMachineState, PZX_MACHINE)
+static void pzx_sysctl_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    switch (addr)
+    {
+        case 0x0:
+            // whatever value is written to this register, we just reset the system
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+            break;
+        default:
+            break;
+    }
 
-// debug data structure
+    return ;
+}
+
+static const MemoryRegionOps pzx_sysctl_ops = {
+    .read = pzx_sysctl_read,
+    .write = pzx_sysctl_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static void pzx_sysctl_init(Object *obj)
+{
+    PzxSysctlState *state = PZX_SYSCTL(obj);
+    SysBusDevice *dev = SYS_BUS_DEVICE(obj);
+
+    memory_region_init_io(&state->iomem, obj, &pzx_sysctl_ops,
+            state, TYPE_PZX_SYSCTL, 0x1000);
+    sysbus_init_mmio(dev, &state->iomem);
+}
+
+static const TypeInfo pzx_sysctl_type_info = {
+    .name = TYPE_PZX_SYSCTL,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(PzxSysctlState),
+    .instance_init = pzx_sysctl_init,
+};
+
+/************************************************************
+----------------- Spi-Controller Device ---------------------
+************************************************************/
+#define PZX_SPI_FIFO_SIZE      16
+#define PZX_SPI_NUM_CS          4
+#define PZX_SPI_DUMMY_BYTE      0xFFu
+#define PZX_SPI_PERIPH_ID_VAL   0x505A5801u
+#define PZX_SPI_VERSION_VAL     0x00010000u
+
+/* Register offsets */
+#define PZX_SPI_REG_CTRL          0x000
+#define PZX_SPI_REG_STATUS        0x004
+#define PZX_SPI_REG_CLKDIV        0x008
+#define PZX_SPI_REG_CS_CTRL       0x00C
+#define PZX_SPI_REG_TXDATA        0x010
+#define PZX_SPI_REG_RXDATA        0x014
+#define PZX_SPI_REG_FIFO_CTRL     0x018
+#define PZX_SPI_REG_FIFO_LEVEL    0x01C
+#define PZX_SPI_REG_INT_STATUS    0x020
+#define PZX_SPI_REG_INT_ENABLE    0x024
+#define PZX_SPI_REG_INT_THRESHOLD 0x028
+#define PZX_SPI_REG_TRANS_LEN     0x02C
+#define PZX_SPI_REG_TRANS_CTRL    0x030
+#define PZX_SPI_REG_TRANS_COUNT   0x034
+#define PZX_SPI_REG_DMA_CTRL      0x038
+#define PZX_SPI_REG_DMA_STATUS    0x03C
+#define PZX_SPI_REG_PERIPH_ID     0xFE0
+#define PZX_SPI_REG_VERSION       0xFE4
+
+#define PZX_SPI_CTRL_ENABLE     (1u << 0)
+#define PZX_SPI_CTRL_ENFIFO     (1u << 1)    
+// Clock Polarity: 0-SCLK idle in low level, 1-SCLK idle in high level
+#define PZX_SPI_CTRL_CPOL       (1u << 8)
+// Clock Phase: 0-collect data at first edge, change data at second edge
+//              1-change data at first edge, collect data at second edge
+#define PZX_SPI_CTRL_CPHA       (1u << 9)
+#define PZX_SPI_CTRL_INITIAL    (PZX_SPI_CTRL_ENABLE | PZX_SPI_CTRL_ENFIFO | \
+                                PZX_SPI_CTRL_CPOL | PZX_SPI_CTRL_CPHA)
+#define PZX_SPI_CTRL_TXFIFO_CLR (1u << 10)
+#define PZX_SPI_CTRL_RXFIFO_CLR (1u << 11)
+
+/* CS_CTRL bits: CS_LEVEL is logical select state (1 = selected) */
+#define PZX_SPI_CS_ENABLE       (1u << 0)
+#define PZX_SPI_CS_POLARITY     (1u << 1)
+#define PZX_SPI_CS_SELECT_SHIFT 2
+#define PZX_SPI_CS_SELECT_MASK  0x3u
+#define PZX_SPI_CS_LEVEL        (1u << 4)
+#define PZX_SPI_CS_CTRL_MASK    0x1Fu
+
+/* TRANS_CTRL bits (self-clearing, read back 0) */
+#define PZX_SPI_TRANS_START     (1u << 0)
+#define PZX_SPI_TRANS_ABORT     (1u << 1)
+
+typedef struct PzxSpiState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    SSIBus *ssi;
+
+    uint32_t ctrl;
+    uint32_t clkdiv;
+    uint32_t cs_ctrl;
+    uint8_t tx_fifo[PZX_SPI_FIFO_SIZE];
+    uint8_t rx_fifo[PZX_SPI_FIFO_SIZE];
+    uint32_t tx_fifo_head;
+    uint32_t tx_fifo_len;
+    uint32_t rx_fifo_head;
+    uint32_t rx_fifo_len;
+
+    uint32_t trans_len;
+    uint32_t trans_count;
+} PzxSpiState;
+
+#define TYPE_PZX_SPI "pzx-spi"
+OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiState, PZX_SPI)
+
+static bool pzx_spi_tx_push(PzxSpiState *s, uint8_t val)
+{
+    if (s->tx_fifo_len >= PZX_SPI_FIFO_DEPTH)
+    {
+        return false;
+    }
+    s->tx_fifo[s->tx_fifo_head] = val;
+    s->tx_fifo_head = (s->tx_fifo_head + 1) % PZX_SPI_FIFO_DEPTH;
+    s->tx_fifo_len++;
+    return true;
+}
+
+static uint8_t pzx_spi_tx_pop(PzxSpiState *s)
+{
+    uint8_t val = s->tx_fifo[s->tx_fifo_tail];
+
+    s->tx_fifo_tail = (s->tx_fifo_tail + 1) % PZX_SPI_FIFO_DEPTH;
+    s->tx_fifo_len--;
+    return val;
+}
+
+static void pzx_spi_rx_push(PzxSpiState *s, uint8_t val)
+{
+    s->rx_fifo[s->rx_fifo_head] = val;
+    s->rx_fifo_head = (s->rx_fifo_head + 1) % PZX_SPI_FIFO_DEPTH;
+    s->rx_fifo_len++;
+}
+
+static bool pzx_spi_rx_pop(PzxSpiState *s, uint8_t *val)
+{
+    if (s->rx_fifo_len == 0)
+    {
+        return false;
+    }
+    *val = s->rx_fifo[s->rx_fifo_tail];
+    s->rx_fifo_tail = (s->rx_fifo_tail + 1) % PZX_SPI_FIFO_DEPTH;
+    s->rx_fifo_len--;
+    return true;
+}
+
+/* Drive physical CS lines: only CS_SELECT is driven to the selected level. */
+static void pzx_spi_drive_cs(PzxSpiState *s)
+{
+    uint32_t sel = (s->cs_ctrl >> PZX_SPI_CS_SELECT_SHIFT) & PZX_SPI_CS_SELECT_MASK;
+    bool pol_high = !!(s->cs_ctrl & PZX_SPI_CS_POLARITY);
+    bool selected = !!(s->cs_ctrl & PZX_SPI_CS_ENABLE) && !!(s->cs_ctrl & PZX_SPI_CS_LEVEL);
+    uint32_t i;
+
+    if (!s->ssi)
+    {
+        return;
+    }
+
+    for (i = 0; i < PZX_SPI_NUM_CS; i++)
+    {
+        DeviceState *slave = ssi_get_cs(s->ssi, i);
+        bool active;
+        int phys_level;
+
+        if (!slave || !object_property_find(OBJECT(slave), SSI_GPIO_CS "[0]"))
+        {
+            continue;
+        }
+
+        active = (i == sel) && selected;
+        phys_level = active ? (pol_high ? 1 : 0) : (pol_high ? 0 : 1);
+        qemu_set_irq(qdev_get_gpio_in_named(slave, SSI_GPIO_CS, 0), phys_level);
+    }
+}
+
+/* Synchronous transfer engine, called from MMIO read/write callbacks.
+ * Stops when done or when RX FIFO is full / disabled. If TX FIFO runs dry,
+ * clocks out 0xFF dummy bytes so pure RX-only reads can proceed. */
+static void pzx_spi_engine_run(PzxSpiState *s)
+{
+    while (s->busy)
+    {
+        uint8_t tx;
+        uint8_t rx;
+
+        if (s->trans_count >= s->trans_len)
+        {
+            s->busy = false;
+            s->trans_done = true;
+            break;
+        }
+
+        if (!(s->fifo_ctrl & PZX_SPI_FIFO_ENABLE) ||
+            s->rx_fifo_len >= PZX_SPI_FIFO_DEPTH)
+        {
+            break;
+        }
+
+        tx = (s->tx_fifo_len > 0) ? pzx_spi_tx_pop(s) : PZX_SPI_DUMMY_BYTE;
+        rx = (uint8_t)(ssi_transfer(s->ssi, tx) & 0xFFu);
+        pzx_spi_rx_push(s, rx);
+        s->trans_count++;
+    }
+}
+
+static uint32_t pzx_spi_get_status(PzxSpiState *s)
+{
+    uint32_t st = 0;
+
+    if (s->busy)
+    {
+        st |= 1u << 0;                  /* BUSY */
+    }
+    if (s->tx_fifo_len == 0)
+    {
+        st |= 1u << 1;                  /* TX_EMPTY */
+    }
+    if (s->tx_fifo_len >= PZX_SPI_FIFO_DEPTH)
+    {
+        st |= 1u << 2;                  /* TX_FULL */
+    }
+    if (s->rx_fifo_len == 0)
+    {
+        st |= 1u << 3;                  /* RX_EMPTY */
+    }
+    if (s->rx_fifo_len >= PZX_SPI_FIFO_DEPTH)
+    {
+        st |= 1u << 4;                  /* RX_FULL */
+    }
+    if (s->tx_fifo_len < PZX_SPI_FIFO_DEPTH)
+    {
+        st |= 1u << 5;                  /* TX_READY */
+    }
+    if (s->rx_fifo_len > 0)
+    {
+        st |= 1u << 6;                  /* RX_READY */
+    }
+    if (s->trans_done)
+    {
+        st |= 1u << 7;                  /* TRANS_DONE */
+    }
+    return st;
+}
+
+static uint64_t pzx_spi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PzxSpiState *s = opaque;
+    uint64_t val = 0;
+
+    switch (addr)
+    {
+        case PZX_SPI_REG_CTRL:
+            val = s->ctrl;
+            break;
+        case PZX_SPI_REG_STATUS:
+            val = pzx_spi_get_status(s);
+            break;
+        case PZX_SPI_REG_CLKDIV:
+            val = s->clkdiv;
+            break;
+        case PZX_SPI_REG_CS_CTRL:
+            val = s->cs_ctrl;
+            break;
+        case PZX_SPI_REG_RXDATA:
+        {
+            uint8_t byte = 0;
+
+            if (pzx_spi_rx_pop(s, &byte))
+            {
+                val = byte;
+                pzx_spi_engine_run(s);  /* free RX slot: resume paused transfer */
+            }
+            break;
+        }
+        case PZX_SPI_REG_FIFO_CTRL:
+            val = s->fifo_ctrl;
+            break;
+        case PZX_SPI_REG_FIFO_LEVEL:
+            val = (s->tx_fifo_len & 0x1Fu) | ((s->rx_fifo_len & 0x1Fu) << 8);
+            break;
+        case PZX_SPI_REG_TRANS_LEN:
+            val = s->trans_len;
+            break;
+        case PZX_SPI_REG_TRANS_COUNT:
+            val = s->trans_count;
+            break;
+        case PZX_SPI_REG_PERIPH_ID:
+            val = PZX_SPI_PERIPH_ID_VAL;
+            break;
+        case PZX_SPI_REG_VERSION:
+            val = PZX_SPI_VERSION_VAL;
+            break;
+
+        /* Interrupt / DMA / TRANS_CTRL are reserved or self-clearing: read 0 */
+        case PZX_SPI_REG_INT_STATUS:
+        case PZX_SPI_REG_INT_ENABLE:
+        case PZX_SPI_REG_INT_THRESHOLD:
+        case PZX_SPI_REG_DMA_CTRL:
+        case PZX_SPI_REG_DMA_STATUS:
+        case PZX_SPI_REG_TRANS_CTRL:
+            val = 0;
+            break;
+
+        default:
+            qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: invalid read at offset 0x%" PRIx64 "\n", (uint64_t)addr);
+            val = 0;
+            break;
+    }
+
+    return val;
+}
+
+static void pzx_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    PzxSpiState *s = opaque;
+    uint32_t v = (uint32_t)value;
+
+    switch (addr)
+    {
+        case PZX_SPI_REG_CTRL:
+            s->ctrl = (v & PZX_SPI_CTRL_RW_MASK) | PZX_SPI_CTRL_MASTER;
+            break;
+
+        case PZX_SPI_REG_CLKDIV:
+            s->clkdiv = v & 0xFFFFu;
+            break;
+
+        case PZX_SPI_REG_CS_CTRL:
+            s->cs_ctrl = v & PZX_SPI_CS_CTRL_MASK;
+            pzx_spi_drive_cs(s);
+            break;
+
+        case PZX_SPI_REG_TXDATA:
+            if (!pzx_spi_tx_push(s, (uint8_t)(v & 0xFFu)))
+            {
+                qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: TXDATA write while TX FIFO full (dropped)\n");
+            }
+            pzx_spi_engine_run(s);
+            break;
+
+        case PZX_SPI_REG_FIFO_CTRL:
+            if (v & PZX_SPI_FIFO_TX_CLEAR)
+            {
+                s->tx_fifo_head = s->tx_fifo_tail = s->tx_fifo_len = 0;
+            }
+            if (v & PZX_SPI_FIFO_RX_CLEAR)
+            {
+                s->rx_fifo_head = s->rx_fifo_tail = s->rx_fifo_len = 0;
+            }
+            s->fifo_ctrl = (v & PZX_SPI_FIFO_ENABLE) ? PZX_SPI_FIFO_ENABLE : 0;
+            pzx_spi_engine_run(s);
+            break;
+
+        case PZX_SPI_REG_TRANS_LEN:
+            s->trans_len = v & 0xFFFFu;
+            break;
+
+        case PZX_SPI_REG_TRANS_CTRL:
+            if (v & PZX_SPI_TRANS_ABORT)
+            {
+                s->busy = false;
+                break;
+            }
+            if (v & PZX_SPI_TRANS_START)
+            {
+                if (!s->busy && (s->ctrl & PZX_SPI_CTRL_ENABLE) &&
+                    s->trans_len > 0 && (s->fifo_ctrl & PZX_SPI_FIFO_ENABLE))
+                {
+                    s->trans_count = 0;
+                    s->trans_done = false;
+                    s->busy = true;
+                    pzx_spi_engine_run(s);
+                }
+            }
+            break;
+
+        /* Interrupt / DMA registers are not implemented: ignore writes */
+        case PZX_SPI_REG_INT_STATUS:
+        case PZX_SPI_REG_INT_ENABLE:
+        case PZX_SPI_REG_INT_THRESHOLD:
+        case PZX_SPI_REG_DMA_CTRL:
+        case PZX_SPI_REG_DMA_STATUS:
+            break;
+
+        default:
+            qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: invalid write at offset 0x%" PRIx64 " (val 0x%" PRIx64 ")\n",
+                          (uint64_t)addr, (uint64_t)value);
+            break;
+    }
+}
+
+static const MemoryRegionOps pzx_spi_ops = {
+    .read = pzx_spi_read,
+    .write = pzx_spi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
+};
+
+static void pzx_spi_reset(DeviceState *dev)
+{
+    PzxSpiState *s = PZX_SPI(dev);
+
+    s->ctrl = PZX_SPI_CTRL_INITIAL;
+    s->clkdiv = 0;
+    s->cs_ctrl = 0;
+    s->fifo_ctrl = PZX_SPI_FIFO_CTRL_RESET;
+
+    memset(s->tx_fifo, 0, sizeof(s->tx_fifo));
+    memset(s->rx_fifo, 0, sizeof(s->rx_fifo));
+    s->tx_fifo_head = s->tx_fifo_tail = s->tx_fifo_len = 0;
+    s->rx_fifo_head = s->rx_fifo_tail = s->rx_fifo_len = 0;
+
+    s->trans_len = 0;
+    s->trans_count = 0;
+
+    pzx_spi_drive_cs(s);
+}
+
+static void pzx_spi_init(Object *obj)
+{
+    PzxSpiState *s = PZX_SPI(obj);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+
+    memory_region_init_io(&s->iomem, obj, &pzx_spi_ops,
+            s, TYPE_PZX_SPI, 0x1000);
+    sysbus_init_mmio(sbd, &s->iomem);
+
+    s->ssi = ssi_create_bus(DEVICE(obj), "ssi");
+    pzx_spi_reset(DEVICE(obj));
+}
+
+static void pzx_spi_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    device_class_set_legacy_reset(dc, pzx_spi_reset);
+}
+
+static const TypeInfo pzx_spi_type_info = {
+    .name = TYPE_PZX_SPI,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(PzxSpiState),
+    .instance_init = pzx_spi_init,
+    .class_init = pzx_spi_class_init,
+};
+
+/************************************************************
+-------------------- Interaction code -----------------------
+************************************************************/
 enum {
     BTN_ENTER = 0,
     BTN_ESCAPE,
@@ -57,130 +522,66 @@ typedef struct {
     QEMUTimer *timer;
 } btn_info;
 
-// machine state
-struct PzxMachineState {
-    MachineState parent;
+static btn_info btns = { 0 };
 
-    ARMCPU *cpu[MAX_CPUS];
-    DeviceState *gic;
-    Clock *refclk24m;
-    MemoryRegion mrom;  // store bootcode
-    MemoryRegion sram;
-    MemoryRegion dram;
-
-    // gpio button
-    btn_info btn;
-};
-
-// self-defined device state
-#define TYPE_PZX_SYSCTL "pzx-sysctl"
-OBJECT_DECLARE_SIMPLE_TYPE(PzxSysctlState, PZX_SYSCTL)
-
-struct PzxSysctlState {
-    SysBusDevice parent;
-    MemoryRegion iomem;
-};
-
-// SPI proxy device (forwards SPI bus traffic to external Python process)
-#define TYPE_PZX_SPI_PROXY "pzx-spi-proxy"
-OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiProxyState, PZX_SPI_PROXY)
-
-#define PZX_SPI_PROXY_SOF       0xA5
-#define PZX_SPI_PROXY_RSP_SOF   0x5A
-#define PZX_SPI_PROXY_OP_CS     0x01
-#define PZX_SPI_PROXY_OP_XFER   0x02
-#define PZX_SPI_PROXY_OP_TRIM   0x04
-
-/*
- * Batch transfer parameters.
- *
- * A synchronous socket round-trip per SPI byte starves the guest: writing
- * one page means >2000 round-trips and a multi-millisecond stall on every
- * page, which shows up as "hrtimer: interrupt took ..." warnings.  Instead:
- *
- *  - Commands that never drive MISO (write enable, program load, page read,
- *    block erase, ...) are buffered here and answered with 0xFF immediately,
- *    then flushed to the model as one burst when the buffer fills up or
- *    when CS is deasserted.
- *  - READ FROM CACHE streams are fetched ahead in PZX_SPI_READ_CHUNK blocks
- *    (one whole page cache) using speculative dummy bytes; the bytes the
- *    master never clocks are dropped again with OP_TRIM right before CS is
- *    deasserted, so the model's per-transaction TX/RX log stays byte-exact.
- *  - GET FEATURE (0x0F) is merged into one round-trip per status poll.
- *
- * Batching matters because every synchronous wait blocks the QEMU vCPU (and
- * therefore guest interrupt delivery) for as long as the Python model takes
- * to answer: one wait per page instead of thousands keeps the guest smooth.
- */
-#define PZX_SPI_BATCH_MAX       4096
-#define PZX_SPI_READ_CHUNK      64  /* read-ahead size in bytes */
-
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
-
-/* How the current CS transaction is handled on the wire. */
-enum {
-    PZX_TXN_DIRECT = 0,   /* one round-trip per byte (READ ID, ...) */
-    PZX_TXN_BATCH_FF,     /* MISO is always 0xFF, buffer MOSI bytes */
-    PZX_TXN_CACHE_READ,   /* READ FROM CACHE: stream with read-ahead */
-    PZX_TXN_GET_FEATURE,  /* 0x0F: cmd + reg glued together, one reply */
-};
-
-struct PzxSpiProxyState {
-    SSIPeripheral parent_obj;
-
-    int listen_fd;
-    int client_fd;
-    bool cs_active;
-    Notifier exit_notifier;
-
-    /* per-CS-transaction batching state */
-    int      txn_mode;
-    uint8_t  txn_cmd;
-    uint32_t txn_bytes;
-    uint8_t  tx_buf[PZX_SPI_BATCH_MAX];
-    size_t   tx_len;
-    uint8_t  rx_buf[PZX_SPI_READ_CHUNK];
-    size_t   rx_len;
-    size_t   rx_pos;
-    uint8_t  feature_rx;  /* cached GET FEATURE data byte */
-
-    /* scratch buffers for one batched round-trip (no stack bloat) */
-    uint8_t  req_buf[PZX_SPI_BATCH_MAX * 3];
-    uint8_t  rsp_buf[PZX_SPI_BATCH_MAX * 2];
-    uint8_t  miso_buf[PZX_SPI_BATCH_MAX];
-};
-
-/*
- * Commands that never return data on MISO: the flash only latches
- * command/address/data-in and keeps MISO high (0xFF).  Returning 0xFF
- * locally and forwarding the bytes later is indistinguishable from a
- * byte-by-byte exchange, and matches what the Python model returns for
- * every byte of these transactions.
- */
-static bool pzx_spi_proxy_is_write_cmd(uint8_t cmd)
+static void pzx_btn_release_cb(void *opaque)
 {
-    switch (cmd) {
-    case 0x06: /* WRITE ENABLE */
-    case 0x04: /* WRITE DISABLE */
-    case 0xFF: /* RESET */
-    case 0x1F: /* SET FEATURE */
-    case 0x13: /* PAGE READ */
-    case 0x10: /* PROGRAM EXECUTE */
-    case 0xD8: /* BLOCK ERASE */
-    case 0x02: /* PROGRAM LOAD */
-    case 0x84: /* PROGRAM LOAD RANDOM */
-        return true;
-    default:
-        return false;
+    (void)opaque;
+
+    if (btns.pressed == 0)
+    {
+        return ;
+    }
+
+    btns.pressed = 0;
+    for (int i = 0; i < BTN_MAX; i++)
+    {
+        qemu_set_irq(btns.gpio[i], 1);
     }
 }
 
-static void pzx_spi_proxy_exit_cleanup(Notifier *notifier, void *data)
+static void pzx_set_btn_press_ms(Object *obj, const char *val, Error **errp)
 {
-    unlink(SPI0_SOCK_PATH);
+    //val format: mask@duration
+    (void)obj;
+    unsigned int mask;
+    unsigned int duration;
+
+    if (btns.pressed || !btns.timer)
+    {
+        error_setg(errp, "pzx: button is pressing or timer is not initialized");
+        return ;
+    }
+
+    if (val == NULL)
+    {
+        error_setg(errp, "pzx: invalid button command");
+        return ;
+    }
+
+    int ret = sscanf(val, "%u@%u", &mask, &duration);
+    if (ret != 2 || duration < 10 || duration > 10000)
+    {
+        error_setg(errp, "pzx: invalid button command");
+        return ;
+    }
+
+    timer_del(btns.timer);
+    btns.pressed = mask;
+    for (int i = 0; i < BTN_MAX; i++)
+    {
+        int level = (mask & (1 << i)) ? 0x0 : 0x1;
+        qemu_set_irq(btns.gpio[i], level);
+    }
+    timer_mod(btns.timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + duration);
 }
+
+/************************************************************
+---------------------- Machine code -------------------------
+************************************************************/
+#define MAX_CPUS 4
+extern const unsigned char bootcode[];
+extern const int bootcode_size;
 
 enum {
     ID_MROM = 0,
@@ -219,671 +620,20 @@ static const MemMapEntry pzx_memmap[] = {
     [ID_DRAM] = { 0x80000000, 0x08000000 },
 };
 
-extern const unsigned char bootcode[];
-extern const int bootcode_size;
+#define TYPE_PZX_MACHINE MACHINE_TYPE_NAME("pzx")
+OBJECT_DECLARE_SIMPLE_TYPE(PzxMachineState, PZX_MACHINE)
 
-// self-defined devices realization
+struct PzxMachineState {
+    MachineState parent;
 
-// sysctl device
-static uint64_t pzx_sysctl_read(void *opaque, hwaddr addr, unsigned size)
-{
-    return 0xffffffffffffffff;
-}
-
-static void pzx_sysctl_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
-{
-    switch (addr)
-    {
-        case 0x0:
-            // whatever value is written to this register, we just reset the system
-            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
-            break;
-        default:
-            break;
-    }
-
-    return ;
-}
-
-static const MemoryRegionOps pzx_sysctl_ops = {
-    .read = pzx_sysctl_read,
-    .write = pzx_sysctl_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
+    ARMCPU *cpu[MAX_CPUS];
+    DeviceState *gic;
+    Clock *refclk24m;
+    MemoryRegion mrom;  // store bootcode
+    MemoryRegion sram;
+    MemoryRegion dram;
 };
 
-static void pzx_sysctl_init(Object *obj)
-{
-    PzxSysctlState *state = PZX_SYSCTL(obj);
-    SysBusDevice *dev = SYS_BUS_DEVICE(obj);
-
-    memory_region_init_io(&state->iomem, obj, &pzx_sysctl_ops,
-            state, "pzx-sysctl", 0x1000);
-    sysbus_init_mmio(dev, &state->iomem);
-}
-
-static const TypeInfo pzx_sysctl_type_info = {
-    .name = TYPE_PZX_SYSCTL,
-    .parent = TYPE_SYS_BUS_DEVICE,
-    .instance_size = sizeof(PzxSysctlState),
-    .instance_init = pzx_sysctl_init,
-};
-
-// pzx-spi-proxy device
-static bool pzx_spi_proxy_write_all(int fd, const uint8_t *buf, size_t len)
-{
-    size_t done = 0;
-
-    while (done < len)
-    {
-        ssize_t ret = send(fd, buf + done, len - done, MSG_NOSIGNAL);
-
-        if (ret < 0 && errno == EINTR)
-        {
-            continue;
-        }
-        if (ret <= 0)
-        {
-            return false;
-        }
-        done += ret;
-    }
-
-    return true;
-}
-
-static bool pzx_spi_proxy_read_all(int fd, uint8_t *buf, size_t len)
-{
-    size_t done = 0;
-
-    while (done < len)
-    {
-        ssize_t ret = recv(fd, buf + done, len - done, 0);
-
-        if (ret < 0 && errno == EINTR)
-        {
-            continue;
-        }
-
-        if (ret <= 0)
-        {
-            return false;
-        }
-        done += ret;
-    }
-
-    return true;
-}
-
-static void pzx_spi_proxy_drop_client(PzxSpiProxyState *s, const char *reason)
-{
-    if (s->client_fd >= 0)
-    {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "pzx-spi-proxy: closing Python connection: %s\n",
-                      reason);
-        close(s->client_fd);
-        s->client_fd = -1;
-    }
-}
-
-static bool pzx_spi_proxy_send_cs(PzxSpiProxyState *s)
-{
-    uint8_t frame[3] = {
-        PZX_SPI_PROXY_SOF,
-        PZX_SPI_PROXY_OP_CS,
-        s->cs_active ? 0x00 : 0x01,
-    };
-
-    if (s->client_fd < 0)
-    {
-        return false;
-    }
-
-    if (!pzx_spi_proxy_write_all(s->client_fd, frame, sizeof(frame)))
-    {
-        pzx_spi_proxy_drop_client(s, "failed to send CS event");
-        return false;
-    }
-
-    return true;
-}
-
-/*
- * Wait for a Python client on the listening socket and accept it.
- * timeout_ms < 0 means wait forever.
- */
-static bool pzx_spi_proxy_accept_client(PzxSpiProxyState *s, int timeout_ms)
-{
-    struct pollfd pfd = {
-        .fd = s->listen_fd,
-        .events = POLLIN,
-    };
-    struct timeval tv = { 0 };
-    int ret;
-    int fd;
-
-    do
-    {
-        ret = poll(&pfd, 1, timeout_ms);
-    } while (ret < 0 && errno == EINTR);
-
-    if (ret == 0)
-    {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "pzx-spi-proxy: no Python client connected to %s "
-                      "within %d ms\n",
-                      SPI0_SOCK_PATH, timeout_ms);
-        return false;
-    }
-    if (ret < 0 || !(pfd.revents & POLLIN))
-    {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "pzx-spi-proxy: poll() on listening socket failed: %s\n",
-                      ret < 0 ? strerror(errno) : "unexpected poll event");
-        return false;
-    }
-
-    do
-    {
-        fd = accept(s->listen_fd, NULL, NULL);
-    } while (fd < 0 && errno == EINTR);
-
-    if (fd < 0)
-    {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "pzx-spi-proxy: accept() failed: %s\n",
-                      strerror(errno));
-        return false;
-    }
-
-    tv.tv_sec = UDS_TIMEOUT_VAL / 1000;
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
-    {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "pzx-spi-proxy: cannot set socket timeout: %s\n",
-                      strerror(errno));
-        close(fd);
-        return false;
-    }
-
-    s->client_fd = fd;
-    qemu_log("pzx-spi-proxy: Python client connected\n");
-
-    if (!pzx_spi_proxy_send_cs(s))
-    {
-        return false;
-    }
-
-    return true;
-}
-
-static bool pzx_spi_proxy_ensure_client(PzxSpiProxyState *s)
-{
-    if (s->client_fd >= 0)
-    {
-        return true;
-    }
-
-    return pzx_spi_proxy_accept_client(s, UDS_TIMEOUT_VAL);
-}
-
-/*
- * Send a burst of MOSI bytes to the Python model in one round-trip and
- * collect the MISO bytes.  The wire format is unchanged: the burst is a
- * run of ordinary 3-byte XFER frames followed by the matching run of
- * 2-byte responses; only the number of socket syscalls / Python wake-ups
- * shrinks from n to one.  On any error the client is dropped and the
- * caller answers 0xFF.
- */
-static bool pzx_spi_proxy_xfer_batch(PzxSpiProxyState *s,
-                                     const uint8_t *mosi, uint8_t *miso,
-                                     size_t n)
-{
-    uint8_t *req = s->req_buf;
-    uint8_t *rsp = s->rsp_buf;
-    size_t i;
-
-    if (n == 0)
-    {
-        return true;
-    }
-    g_assert(n <= PZX_SPI_BATCH_MAX);
-
-    for (i = 0; i < n; i++)
-    {
-        req[i * 3 + 0] = PZX_SPI_PROXY_SOF;
-        req[i * 3 + 1] = PZX_SPI_PROXY_OP_XFER;
-        req[i * 3 + 2] = mosi[i];
-    }
-
-    if (!pzx_spi_proxy_ensure_client(s))
-    {
-        return false;
-    }
-
-    if (!pzx_spi_proxy_write_all(s->client_fd, req, n * 3) ||
-        !pzx_spi_proxy_read_all(s->client_fd, rsp, n * 2))
-    {
-        pzx_spi_proxy_drop_client(s, "SPI batch transfer I/O failed");
-        return false;
-    }
-
-    for (i = 0; i < n; i++)
-    {
-        if (rsp[i * 2] != PZX_SPI_PROXY_RSP_SOF)
-        {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "pzx-spi-proxy: invalid response header 0x%02x\n",
-                          rsp[i * 2]);
-            pzx_spi_proxy_drop_client(s, "invalid response header");
-            return false;
-        }
-        if (miso)
-        {
-            miso[i] = rsp[i * 2 + 1];
-        }
-    }
-
-    return true;
-}
-
-/* Push buffered MOSI bytes to the model as one burst. */
-static bool pzx_spi_proxy_flush_tx(PzxSpiProxyState *s)
-{
-    bool ok;
-
-    if (s->tx_len == 0)
-    {
-        return true;
-    }
-    if (!pzx_spi_proxy_ensure_client(s))
-    {
-        s->tx_len = 0;
-        return false;
-    }
-    ok = pzx_spi_proxy_xfer_batch(s, s->tx_buf, NULL, s->tx_len);
-    s->tx_len = 0;
-    return ok;
-}
-
-/*
- * Drop the trailing bytes of a READ FROM CACHE read-ahead that the master
- * never clocked, so the model's per-transaction TX/RX log stays exactly
- * what was on the wire.
- */
-static void pzx_spi_proxy_send_trim(PzxSpiProxyState *s, size_t count)
-{
-    while (count > 0 && s->client_fd >= 0)
-    {
-        uint8_t frame[3] = {
-            PZX_SPI_PROXY_SOF,
-            PZX_SPI_PROXY_OP_TRIM,
-            count > 255 ? 255 : (uint8_t)count,
-        };
-
-        if (!pzx_spi_proxy_write_all(s->client_fd, frame, sizeof(frame)))
-        {
-            pzx_spi_proxy_drop_client(s, "failed to send trim");
-            return;
-        }
-        count -= frame[2];
-    }
-}
-
-static void pzx_spi_proxy_reset_txn(PzxSpiProxyState *s)
-{
-    s->txn_mode = PZX_TXN_DIRECT;
-    s->txn_cmd = 0;
-    s->txn_bytes = 0;
-    s->tx_len = 0;
-    s->rx_len = 0;
-    s->rx_pos = 0;
-    s->feature_rx = 0xff;
-}
-
-/*
- * Start the data phase of READ FROM CACHE: send the command/column/dummy
- * bytes still sitting in tx_buf together with a read-ahead chunk of
- * speculative dummy bytes, all in one round-trip.  The dummy value is
- * 0x00, which is also what the Linux spi-pl022 driver clocks out while
- * reading.
- */
-static void pzx_spi_proxy_cache_refill(PzxSpiProxyState *s)
-{
-    size_t hlen = s->tx_len;
-    size_t total = hlen + PZX_SPI_READ_CHUNK;
-
-    s->rx_len = 0;
-    s->rx_pos = 0;
-
-    g_assert(total <= PZX_SPI_BATCH_MAX);
-    memset(s->tx_buf + hlen, 0x00, PZX_SPI_READ_CHUNK);
-
-    if (!pzx_spi_proxy_xfer_batch(s, s->tx_buf, s->miso_buf, total))
-    {
-        s->tx_len = 0;
-        return;
-    }
-
-    s->tx_len = 0;
-    memcpy(s->rx_buf, s->miso_buf + hlen, PZX_SPI_READ_CHUNK);
-    s->rx_len = PZX_SPI_READ_CHUNK;
-    s->rx_pos = 0;
-}
-
-static void pzx_spi_proxy_realize(SSIPeripheral *ssidev, Error **errp)
-{
-    PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
-    struct sockaddr_un addr = { 0 };
-    int fd;
-
-    fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0)
-    {
-        error_setg_errno(errp, errno,
-                         "pzx-spi-proxy: socket() failed");
-        return;
-    }
-
-    addr.sun_family = AF_UNIX;
-    g_strlcpy(addr.sun_path, SPI0_SOCK_PATH, sizeof(addr.sun_path));
-
-    if (unlink(SPI0_SOCK_PATH) < 0 && errno != ENOENT)
-    {
-        error_setg_errno(errp, errno,
-                         "pzx-spi-proxy: unlink(%s) failed",
-                         SPI0_SOCK_PATH);
-        close(fd);
-        return;
-    }
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
-    {
-        error_setg_errno(errp, errno,
-                         "pzx-spi-proxy: bind(%s) failed",
-                         SPI0_SOCK_PATH);
-        close(fd);
-        return;
-    }
-    if (listen(fd, 1) < 0)
-    {
-        error_setg_errno(errp, errno,
-                         "pzx-spi-proxy: listen() failed");
-        close(fd);
-        unlink(SPI0_SOCK_PATH);
-        return;
-    }
-
-    s->listen_fd = fd;
-    qemu_add_exit_notifier(&s->exit_notifier);
-
-    /*
-     * Block machine initialization until the external Python SPI device
-     * model is up and connected, so the guest never starts before the
-     * emulated SPI NAND is ready.
-     */
-    qemu_log("pzx-spi-proxy: waiting for Python client on %s ...\n",
-             SPI0_SOCK_PATH);
-    if (!pzx_spi_proxy_accept_client(s, -1))
-    {
-        error_setg(errp, "pzx-spi-proxy: failed to accept Python client");
-        close(fd);
-        s->listen_fd = -1;
-        unlink(SPI0_SOCK_PATH);
-        return;
-    }
-}
-
-static int pzx_spi_proxy_set_cs(SSIPeripheral *ssidev, bool cs_level)
-{
-    PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
-    bool asserted = !cs_level;
-
-    if (asserted)
-    {
-        pzx_spi_proxy_reset_txn(s);
-        s->cs_active = true;
-        if (s->client_fd >= 0)
-        {
-            pzx_spi_proxy_send_cs(s);
-        }
-        return 0;
-    }
-
-    /* CS deasserted: finish the transaction in order. */
-    if (s->client_fd < 0)
-    {
-        s->cs_active = false;
-        pzx_spi_proxy_reset_txn(s);
-        return 0;
-    }
-
-    /* 1. bytes the model has not seen yet (buffered write/control bytes) */
-    pzx_spi_proxy_flush_tx(s);
-
-    /* 2. bytes we prefetched but the master never clocked */
-    if (s->rx_len > s->rx_pos)
-    {
-        pzx_spi_proxy_send_trim(s, s->rx_len - s->rx_pos);
-    }
-
-    /* 3. close the transaction (the model logs the TX/RX dump here) */
-    s->cs_active = false;
-    pzx_spi_proxy_send_cs(s);
-    pzx_spi_proxy_reset_txn(s);
-
-    return 0;
-}
-
-static uint32_t pzx_spi_proxy_transfer(SSIPeripheral *ssidev, uint32_t value)
-{
-    PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
-    uint8_t mosi = value & 0xff;
-    uint32_t idx;
-
-    if (!s->cs_active)
-    {
-        /* Not selected: the model ignores these bytes and answers 0xFF. */
-        return 0xff;
-    }
-
-    idx = s->txn_bytes;
-
-    if (idx == 0)
-    {
-        s->txn_cmd = mosi;
-        if (pzx_spi_proxy_is_write_cmd(mosi))
-        {
-            s->txn_mode = PZX_TXN_BATCH_FF;
-        }
-        else if (mosi == 0x0B || mosi == 0x03)
-        {
-            s->txn_mode = PZX_TXN_CACHE_READ;
-        }
-        else if (mosi == 0x0F)
-        {
-            s->txn_mode = PZX_TXN_GET_FEATURE;
-        }
-        else
-        {
-            s->txn_mode = PZX_TXN_DIRECT;
-        }
-    }
-    s->txn_bytes = idx + 1;
-
-    switch (s->txn_mode)
-    {
-    case PZX_TXN_BATCH_FF:
-        /* MISO stays 0xFF; the model receives these bytes at flush time. */
-        s->tx_buf[s->tx_len++] = mosi;
-        if (s->tx_len == PZX_SPI_BATCH_MAX)
-        {
-            pzx_spi_proxy_flush_tx(s);
-        }
-        return 0xff;
-
-    case PZX_TXN_CACHE_READ:
-    {
-        /* 0x0B: cmd + 2-byte column + 1 dummy; 0x03: cmd + 2-byte column */
-        uint32_t hdr = (s->txn_cmd == 0x0B) ? 4 : 3;
-
-        if (idx < hdr)
-        {
-            s->tx_buf[s->tx_len++] = mosi;
-            return 0xff;
-        }
-        if (s->rx_pos == s->rx_len)
-        {
-            pzx_spi_proxy_cache_refill(s);
-            if (s->rx_len == 0)
-            {
-                return 0xff;
-            }
-        }
-        return s->rx_buf[s->rx_pos++];
-    }
-
-    case PZX_TXN_GET_FEATURE:
-    {
-        /* 0x0F cmd, 1-byte register address, then the value: MISO is 0xFF
-         * for the first two bytes (the model answers the reg address with
-         * 0xFF and repeats the register value for any further clock). */
-        if (idx < 2)
-        {
-            s->tx_buf[s->tx_len++] = mosi;
-            return 0xff;
-        }
-        if (idx == 2)
-        {
-            uint8_t rx[3];
-
-            s->tx_buf[s->tx_len++] = mosi;
-            g_assert(s->tx_len == 3);
-            if (pzx_spi_proxy_xfer_batch(s, s->tx_buf, rx, 3))
-            {
-                s->feature_rx = rx[2];
-            }
-            s->tx_len = 0;
-            return s->feature_rx;
-        }
-        return s->feature_rx;
-    }
-
-    case PZX_TXN_DIRECT:
-    default:
-    {
-        uint8_t rx = 0xff;
-
-        pzx_spi_proxy_xfer_batch(s, &mosi, &rx, 1);
-        return rx;
-    }
-    }
-}
-
-static void pzx_spi_proxy_unrealize(DeviceState *dev)
-{
-    PzxSpiProxyState *s = PZX_SPI_PROXY(dev);
-
-    pzx_spi_proxy_drop_client(s, "device unrealized");
-    if (s->listen_fd >= 0)
-    {
-        close(s->listen_fd);
-        s->listen_fd = -1;
-    }
-
-    unlink(SPI0_SOCK_PATH);
-}
-
-static void pzx_spi_proxy_instance_init(Object *obj)
-{
-    PzxSpiProxyState *s = PZX_SPI_PROXY(obj);
-
-    s->listen_fd = -1;
-    s->client_fd = -1;
-    s->cs_active = false;
-    s->exit_notifier.notify = pzx_spi_proxy_exit_cleanup;
-    pzx_spi_proxy_reset_txn(s);
-}
-
-static void pzx_spi_proxy_class_init(ObjectClass *klass, const void *data)
-{
-    SSIPeripheralClass *ssc = SSI_PERIPHERAL_CLASS(klass);
-    DeviceClass *dc = DEVICE_CLASS(klass);
-
-    ssc->realize = pzx_spi_proxy_realize;
-    ssc->set_cs = pzx_spi_proxy_set_cs;
-    ssc->transfer = pzx_spi_proxy_transfer;
-    ssc->cs_polarity = SSI_CS_LOW;
-
-    dc->unrealize = pzx_spi_proxy_unrealize;
-}
-
-static const TypeInfo pzx_spi_proxy_type_info = {
-    .name = TYPE_PZX_SPI_PROXY,
-    .parent = TYPE_SSI_PERIPHERAL,
-    .instance_size = sizeof(PzxSpiProxyState),
-    .instance_init = pzx_spi_proxy_instance_init,
-    .class_init = pzx_spi_proxy_class_init,
-};
-
-// qemu gpio button code
-static void pzx_btn_release_cb(void *opaque)
-{
-    PzxMachineState *state = opaque;
-
-    pzxdebug("[time out: mask=%u, pressed=%u]\n", state->btn.pressed, state->btn.pressed);
-    if (state->btn.pressed == 0)
-    {
-        return ;
-    }
-
-    state->btn.pressed = 0;
-    for (int i = 0; i < BTN_MAX; i++)
-    {
-        qemu_set_irq(state->btn.gpio[i], 1);
-    }
-}
-
-static void pzx_set_btn_press_ms(Object *obj, const char *val, Error **errp)
-{
-    //val format: mask@duration
-    PzxMachineState *state = PZX_MACHINE(obj);
-    unsigned int mask;
-    unsigned int duration;
-
-    if (state->btn.pressed || !state->btn.timer)
-    {
-        error_setg(errp, "pzx: is pressing or timer is not initialized");
-        return ;
-    }
-
-    if (val == NULL)
-    {
-        error_setg(errp, "pzx: invalid command");
-        return ;
-    }
-
-    int ret = sscanf(val, "%u@%u", &mask, &duration);
-    if (ret != 2 || duration < 10 || duration > 10000)
-    {
-        error_setg(errp, "pzx: invalid command");
-        return ;
-    }
-
-    pzxdebug("[btn press: mask=%u, duration=%u]\n", mask, duration);
-    timer_del(state->btn.timer);
-    state->btn.pressed = mask;
-    for (int i = 0; i < BTN_MAX; i++)
-    {
-        int level = (mask & (1 << i)) ? 0x0 : 0x1;
-        pzxdebug("[btn press: btn=%d, level=%d]\n", i, level);
-        qemu_set_irq(state->btn.gpio[i], level);
-    }
-    timer_mod(state->btn.timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + duration);
-}
-
-// board code
 static void pzx_machine_init(MachineState *machine)
 {
     PzxMachineState *state = PZX_MACHINE(machine);
@@ -985,6 +735,10 @@ static void pzx_machine_init(MachineState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sysctl), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(sysctl), 0, pzx_memmap[ID_SYSCTL].base);
 
+    DeviceState *spi0 = qdev_new(TYPE_PZX_SPI);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(spi0), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(spi0), 0, pzx_memmap[ID_SPI0].base);
+
     DeviceState *net_dev = qdev_new("virtio-mmio");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(net_dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(net_dev), 0, pzx_memmap[ID_VIRTIO_NET].base);
@@ -997,41 +751,28 @@ static void pzx_machine_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, pzx_memmap[ID_GPIO].base);
     sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0, qdev_get_gpio_in(state->gic, IRQ_GPIO));
 
-    // SPI controller + pzx-spi-proxy peripheral
-    DeviceState *spi_dev = qdev_new("pl022");
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(spi_dev), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(spi_dev), 0, pzx_memmap[ID_SPI0].base);
-    sysbus_connect_irq(SYS_BUS_DEVICE(spi_dev), 0, qdev_get_gpio_in(state->gic, IRQ_SPI0));
-
-    BusState *spi_bus = qdev_get_child_bus(spi_dev, "ssi");
-    DeviceState *spi_proxy = qdev_new(TYPE_PZX_SPI_PROXY);
-    qdev_realize(spi_proxy, spi_bus, &error_fatal);
-    qdev_connect_gpio_out(gpio, 2, qdev_get_gpio_in_named(spi_proxy, SSI_GPIO_CS, 0));
-    object_unref(OBJECT(spi_proxy));
-
-    // set debug code gpio button
+    // set button interactions code
     for (i = 0; i < BTN_MAX; i++)
     {
-        state->btn.gpio[i] = qdev_get_gpio_in(gpio, i);
-        qemu_set_irq(state->btn.gpio[i], 1);
+        btns.gpio[i] = qdev_get_gpio_in(gpio, i);
+        qemu_set_irq(btns.gpio[i], 1);
     }
-    state->btn.timer = timer_new_ms(QEMU_CLOCK_REALTIME, pzx_btn_release_cb, state);
-    state->btn.pressed = 0;
+    btns.timer = timer_new_ms(QEMU_CLOCK_REALTIME, pzx_btn_release_cb, state);
+    btns.pressed = 0;
 
     rom_add_blob_fixed("bootcode", bootcode, bootcode_size, pzx_memmap[ID_MROM].base);
 }
 
 static void pzx_machine_finalize(Object *obj)
 {
-    PzxMachineState *state = PZX_MACHINE(obj);
+    (void)obj;
 
-    if (state->btn.timer)
+    if (btns.timer)
     {
-        timer_del(state->btn.timer);
-        timer_free(state->btn.timer);
-        state->btn.timer = NULL;
+        timer_del(btns.timer);
+        timer_free(btns.timer);
+        btns.timer = NULL;
     }
-    unlink(SPI0_SOCK_PATH);
 }
 
 static void pzx_machine_class_init(ObjectClass *oc, const void *data)
@@ -1060,7 +801,7 @@ static const TypeInfo pzx_machine_type_info = {
 static void pzx_machine_register_type(void)
 {
     type_register_static(&pzx_sysctl_type_info);
-    type_register_static(&pzx_spi_proxy_type_info);
+    type_register_static(&pzx_spi_type_info);
     type_register_static(&pzx_machine_type_info);
 }
 type_init(pzx_machine_register_type)
