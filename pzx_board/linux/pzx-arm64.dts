@@ -152,19 +152,14 @@
 			#interrupt-cells = <2>;
 		};
 
-/*
 		spi0: spi@900000 {
-			compatible = "arm,pl022", "arm,primecell";
+			compatible = "pzx-board,pzx-spi";
 			reg = <0x0 0x00900000 0x0 0x1000>;
-			interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
-			clocks = <&refclk>, <&refclk>;
-			clock-names = "sspclk", "apb_pclk";
+			clocks = <&refclk>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			num-cs = <1>;
-			cs-gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
 			status = "okay";
-
+/*
 			nand@0 {
 				compatible = "spi-nand";
 				reg = <0>;
@@ -202,8 +197,8 @@
 						reg = <0x3800000 0x3000000>;
 					};
 				};
-			};
-		}; */
+			}; */
+		};
 	};
 
 	gpio-keys {

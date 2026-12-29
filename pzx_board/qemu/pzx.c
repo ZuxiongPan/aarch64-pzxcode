@@ -9,6 +9,7 @@
 #include "hw/boards.h"
 #include "hw/qdev-clock.h"
 #include "hw/arm/boot.h"
+#include "hw/virtio/virtio-mmio.h"
 #include "hw/sd/sd.h"
 #include "hw/char/pl011.h"
 #include "hw/ssi/ssi.h"
@@ -87,56 +88,46 @@ static const TypeInfo pzx_sysctl_type_info = {
 ************************************************************/
 #define PZX_SPI_FIFO_SIZE       16
 #define PZX_SPI_NUM_CS          4
-#define PZX_SPI_DUMMY_BYTE      0xffu
-#define PZX_SPI_PERIPH_ID_VAL   0x50535049u // 'PSPI'
-#define PZX_SPI_VERSION_VAL     0x00010000u
+#define PZX_SPI_PERIPH_ID_VAL   0x58535049u // 'XSPI'
 
 /* Register offsets */
 #define PZX_SPI_REG_CTRL          0x000
 #define PZX_SPI_REG_STATUS        0x004
 #define PZX_SPI_REG_CLKDIV        0x008
 #define PZX_SPI_REG_CS_CTRL       0x00C
-#define PZX_SPI_REG_TXDATA        0x010
-#define PZX_SPI_REG_RXDATA        0x014
-#define PZX_SPI_REG_VERSION       0x018
-#define PZX_SPI_REG_FIFO_LEVEL    0x01C
-#define PZX_SPI_REG_INT_STATUS    0x020
-#define PZX_SPI_REG_INT_ENABLE    0x024
-#define PZX_SPI_REG_INT_THRESHOLD 0x028
-#define PZX_SPI_REG_TRANS_LEN     0x02C
-#define PZX_SPI_REG_TRANS_CTRL    0x030
-#define PZX_SPI_REG_TRANS_COUNT   0x034
-#define PZX_SPI_REG_DMA_CTRL      0x038
-#define PZX_SPI_REG_DMA_STATUS    0x03C
-#define PZX_SPI_REG_PERIPH_ID     0xFE0
+#define PZX_SPI_REG_MOSIDATA      0x010
+#define PZX_SPI_REG_MISODATA      0x014
+#define PZX_SPI_REG_PERIPH_ID     0x018
 
-#define PZX_SPI_CTRL_ENABLE     (1u << 0)
-#define PZX_SPI_CTRL_ENFIFO     (1u << 1)
+#define PZX_SPI_CTRL_ENABLE        (1u << 0)
+#define PZX_SPI_CTRL_ENFIFO        (1u << 1)
 // Clock Polarity: 0-SCLK idle in low level, 1-SCLK idle in high level
-#define PZX_SPI_CTRL_CPOL       (1u << 8)
+#define PZX_SPI_CTRL_CPOL          (1u << 8)
 // Clock Phase: 0-collect data at first edge, change data at second edge
 //              1-change data at first edge, collect data at second edge
-#define PZX_SPI_CTRL_CPHA       (1u << 9)
-#define PZX_SPI_CTRL_INITIAL    (PZX_SPI_CTRL_ENABLE | \
-    PZX_SPI_CTRL_ENFIFO | PZX_SPI_CTRL_CPOL | PZX_SPI_CTRL_CPHA)
-#define PZX_SPI_CTRL_MOSIFIFO_CLR (1u << 10)
-#define PZX_SPI_CTRL_MISOFIFO_CLR (1u << 11)
+#define PZX_SPI_CTRL_CPHA          (1u << 9)
+#define PZX_SPI_CTRL_MOSIFIFO_CLR  (1u << 10)
+#define PZX_SPI_CTRL_MISOFIFO_CLR  (1u << 11)
+#define PZX_SPI_CTRL_CFG_MASK      (PZX_SPI_CTRL_ENABLE | PZX_SPI_CTRL_ENFIFO | \
+                                    PZX_SPI_CTRL_CPOL | PZX_SPI_CTRL_CPHA)
+#define PZX_SPI_CTRL_INITIAL       (PZX_SPI_CTRL_ENABLE | PZX_SPI_CTRL_ENFIFO | \
+                                    PZX_SPI_CTRL_CPOL | PZX_SPI_CTRL_CPHA)
 
-#define PZX_SPI_STAT_BUSY        (1u << 0)
-#define PZX_SPI_STAT_MOSI_READY  (1u << 1)
-#define PZX_SPI_STAT_MOSI_FULL   (1u << 2)
-#define PZX_SPI_STAT_MISO_READY  (1u << 4)
-#define PZX_SPI_STAT_MISO_FULL   (1u << 5)
-#define PZX_SPI_STAT_INITIAL     (PZX_SPI_STAT_MOSI_READY | PZX_SPI_STAT_MISO_READY)
+#define PZX_SPI_STAT_MOSI_BUSY     (1u << 0)
+#define PZX_SPI_STAT_MOSI_READY    (1u << 1)
+#define PZX_SPI_STAT_MOSI_FULL     (1u << 2)
+#define PZX_SPI_STAT_MISO_BUSY     (1u << 4)
+#define PZX_SPI_STAT_MISO_READY    (1u << 5)
+#define PZX_SPI_STAT_MISO_FULL     (1u << 6)
+#define PZX_SPI_STAT_INITIAL       (PZX_SPI_STAT_MOSI_READY | PZX_SPI_STAT_MISO_READY)
 
-// Chip Select: if ENABLE is set and the real CS-level is same as the CS_POLARITY, then the spi slave is selected
-#define PZX_SPI_CS_ADDR_MASK    (0xfu)
-#define PZX_SPI_CS_ENABLE       (1u << 4)
-#define PZX_SPI_CS_POLARITY     (1u << 5)
-
-/* TRANS_CTRL bits (self-clearing, read back 0) */
-#define PZX_SPI_TRANS_START     (1u << 0)
-#define PZX_SPI_TRANS_ABORT     (1u << 1)
+// Chip Select: if ENABLE is set and the real CS-level is same as the CS_POLARITY,
+// then the spi slave is selected. Asserted level = POLARITY, idle level = !POLARITY.
+#define PZX_SPI_CS_ADDR_MASK       (0xfu)
+#define PZX_SPI_CS_ENABLE          (1u << 4)
+#define PZX_SPI_CS_POLARITY        (1u << 5)
+#define PZX_SPI_CS_CTRL_MASK       (PZX_SPI_CS_ADDR_MASK | PZX_SPI_CS_ENABLE | \
+                                    PZX_SPI_CS_POLARITY)
 
 typedef struct PzxSpiState {
     SysBusDevice parent_obj;
@@ -144,113 +135,157 @@ typedef struct PzxSpiState {
     SSIBus *ssi;
 
     uint32_t ctrl;
-    uint32_t status;
     uint32_t clkdiv;
     uint32_t cs_ctrl;
     uint8_t mosi_fifo[PZX_SPI_FIFO_SIZE];
     uint8_t miso_fifo[PZX_SPI_FIFO_SIZE];
-    uint32_t mosi_fifo_head;
-    uint32_t mosi_fifo_len;
-    uint32_t miso_fifo_head;
-    uint32_t miso_fifo_len;
+    uint32_t mosi_head;
+    uint32_t mosi_len;
+    uint32_t miso_head;
+    uint32_t miso_len;
 } PzxSpiState;
 
 #define TYPE_PZX_SPI "pzx-spi"
 OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiState, PZX_SPI)
 
-static bool pzx_spi_tx_push(PzxSpiState *s, uint8_t val)
+/* ENFIFO=1: 16-byte FIFO; ENFIFO=0: falls back to a single-byte holding register */
+static uint32_t pzx_spi_fifo_depth(PzxSpiState *s)
 {
-    if (s->tx_fifo_len >= PZX_SPI_FIFO_DEPTH)
+    return (s->ctrl & PZX_SPI_CTRL_ENFIFO) ? PZX_SPI_FIFO_SIZE : 1;
+}
+
+static bool pzx_spi_mosi_push(PzxSpiState *s, uint8_t val)
+{
+    if (s->mosi_len >= pzx_spi_fifo_depth(s))
     {
         return false;
     }
-    s->tx_fifo[s->tx_fifo_head] = val;
-    s->tx_fifo_head = (s->tx_fifo_head + 1) % PZX_SPI_FIFO_DEPTH;
-    s->tx_fifo_len++;
+    s->mosi_fifo[(s->mosi_head + s->mosi_len) % PZX_SPI_FIFO_SIZE] = val;
+    s->mosi_len++;
     return true;
 }
 
-static uint8_t pzx_spi_tx_pop(PzxSpiState *s)
+static bool pzx_spi_mosi_pop(PzxSpiState *s, uint8_t *val)
 {
-    uint8_t val = s->tx_fifo[s->tx_fifo_tail];
-
-    s->tx_fifo_tail = (s->tx_fifo_tail + 1) % PZX_SPI_FIFO_DEPTH;
-    s->tx_fifo_len--;
-    return val;
-}
-
-static void pzx_spi_rx_push(PzxSpiState *s, uint8_t val)
-{
-    s->rx_fifo[s->rx_fifo_head] = val;
-    s->rx_fifo_head = (s->rx_fifo_head + 1) % PZX_SPI_FIFO_DEPTH;
-    s->rx_fifo_len++;
-}
-
-static bool pzx_spi_rx_pop(PzxSpiState *s, uint8_t *val)
-{
-    if (s->rx_fifo_len == 0)
+    if (s->mosi_len == 0)
     {
         return false;
     }
-    *val = s->rx_fifo[s->rx_fifo_tail];
-    s->rx_fifo_tail = (s->rx_fifo_tail + 1) % PZX_SPI_FIFO_DEPTH;
-    s->rx_fifo_len--;
+    *val = s->mosi_fifo[s->mosi_head];
+    s->mosi_head = (s->mosi_head + 1) % PZX_SPI_FIFO_SIZE;
+    s->mosi_len--;
     return true;
+}
+
+static bool pzx_spi_miso_push(PzxSpiState *s, uint8_t val)
+{
+    if (s->miso_len >= pzx_spi_fifo_depth(s))
+    {
+        return false;
+    }
+    s->miso_fifo[(s->miso_head + s->miso_len) % PZX_SPI_FIFO_SIZE] = val;
+    s->miso_len++;
+    return true;
+}
+
+static bool pzx_spi_miso_pop(PzxSpiState *s, uint8_t *val)
+{
+    if (s->miso_len == 0)
+    {
+        return false;
+    }
+    *val = s->miso_fifo[s->miso_head];
+    s->miso_head = (s->miso_head + 1) % PZX_SPI_FIFO_SIZE;
+    s->miso_len--;
+    return true;
+}
+
+static uint32_t pzx_spi_get_status(PzxSpiState *s)
+{
+    uint32_t depth = pzx_spi_fifo_depth(s);
+    uint32_t st = 0;
+
+    if (s->mosi_len > 0)
+    {
+        st |= PZX_SPI_STAT_MOSI_BUSY;
+    }
+    if (s->mosi_len < depth)
+    {
+        st |= PZX_SPI_STAT_MOSI_READY;
+    }
+    if (s->mosi_len >= depth)
+    {
+        st |= PZX_SPI_STAT_MOSI_FULL;
+    }
+    if (s->miso_len > 0)
+    {
+        st |= PZX_SPI_STAT_MISO_BUSY;
+    }
+    if (s->miso_len < depth)
+    {
+        st |= PZX_SPI_STAT_MISO_READY;
+    }
+    if (s->miso_len >= depth)
+    {
+        st |= PZX_SPI_STAT_MISO_FULL;
+    }
+    return st;
+}
+
+static bool pzx_spi_cs_selected(PzxSpiState *s)
+{
+    return !!(s->cs_ctrl & PZX_SPI_CS_ENABLE) &&
+           ((s->cs_ctrl & PZX_SPI_CS_ADDR_MASK) < PZX_SPI_NUM_CS);
 }
 
 static void pzx_spi_drive_cs(PzxSpiState *s)
 {
+    uint32_t addr = s->cs_ctrl & PZX_SPI_CS_ADDR_MASK;
+    bool enable = !!(s->cs_ctrl & PZX_SPI_CS_ENABLE);
+    bool active_high = !!(s->cs_ctrl & PZX_SPI_CS_POLARITY);
+    uint32_t i;
+
     if (!s->ssi)
     {
         return;
     }
 
-    uint8_t addr = s->cs_ctrl & PZX_SPI_CS_ADDR_MASK;
-    bool pol_high = !!(s->cs_ctrl & PZX_SPI_CS_POLARITY);
-    bool selected = !!(s->cs_ctrl & PZX_SPI_CS_ENABLE) && !!(s->cs_ctrl & PZX_SPI_CS_LEVEL);
-    uint32_t i;
-
     for (i = 0; i < PZX_SPI_NUM_CS; i++)
     {
         DeviceState *slave = ssi_get_cs(s->ssi, i);
-        bool active;
-        int phys_level;
+        bool asserted = enable && (i == addr);
+        int level = asserted ? (active_high ? 1 : 0) : (active_high ? 0 : 1);
 
-        if (!slave || !object_property_find(OBJECT(slave), SSI_GPIO_CS "[0]"))
+        if (!slave)
         {
             continue;
         }
-
-        active = (i == sel) && selected;
-        phys_level = active ? (pol_high ? 1 : 0) : (pol_high ? 0 : 1);
-        qemu_set_irq(qdev_get_gpio_in_named(slave, SSI_GPIO_CS, 0), phys_level);
+        if (!object_property_find(OBJECT(slave), SSI_GPIO_CS "[0]"))
+        {
+            continue;
+        }
+        qemu_set_irq(qdev_get_gpio_in_named(slave, SSI_GPIO_CS, 0), level);
     }
 }
 
 static void pzx_spi_engine_run(PzxSpiState *s)
 {
-    while (s->busy)
+    uint32_t depth;
+
+    if (!s->ssi || !(s->ctrl & PZX_SPI_CTRL_ENABLE) || !pzx_spi_cs_selected(s))
     {
-        uint8_t tx;
+        return;
+    }
+
+    depth = pzx_spi_fifo_depth(s);
+    while (s->mosi_len > 0 && s->miso_len < depth)
+    {
+        uint8_t tx = 0;
         uint8_t rx;
 
-        if (s->trans_count >= s->trans_len)
-        {
-            s->busy = false;
-            s->trans_done = true;
-            break;
-        }
-
-        if (!(s->fifo_ctrl & PZX_SPI_FIFO_ENABLE) ||
-            s->rx_fifo_len >= PZX_SPI_FIFO_DEPTH)
-        {
-            break;
-        }
-
-        tx = (s->tx_fifo_len > 0) ? pzx_spi_tx_pop(s) : PZX_SPI_DUMMY_BYTE;
-        rx = (uint8_t)(ssi_transfer(s->ssi, tx) & 0xFFu);
-        pzx_spi_rx_push(s, rx);
-        s->trans_count++;
+        pzx_spi_mosi_pop(s, &tx);
+        rx = (uint8_t)(ssi_transfer(s->ssi, tx) & 0xffu);
+        pzx_spi_miso_push(s, rx);
     }
 }
 
@@ -265,7 +300,7 @@ static uint64_t pzx_spi_read(void *opaque, hwaddr addr, unsigned size)
             val = s->ctrl;
             break;
         case PZX_SPI_REG_STATUS:
-            val = s->status;
+            val = pzx_spi_get_status(s);
             break;
         case PZX_SPI_REG_CLKDIV:
             val = s->clkdiv;
@@ -273,41 +308,23 @@ static uint64_t pzx_spi_read(void *opaque, hwaddr addr, unsigned size)
         case PZX_SPI_REG_CS_CTRL:
             val = s->cs_ctrl;
             break;
-        case PZX_SPI_REG_RXDATA:
+        case PZX_SPI_REG_MISODATA:
         {
             uint8_t byte = 0;
 
-            if (pzx_spi_rx_pop(s, &byte))
+            if (pzx_spi_miso_pop(s, &byte))
             {
                 val = byte;
-                pzx_spi_engine_run(s);  /* free RX slot: resume paused transfer */
+                pzx_spi_engine_run(s);  /* a MISO slot was freed: resume stalled transfers */
+            }
+            else
+            {
+                qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MISODATA read while MISO FIFO empty\n");
             }
             break;
         }
-        case PZX_SPI_REG_FIFO_LEVEL:
-            val = (s->tx_fifo_len & 0x1Fu) | ((s->rx_fifo_len & 0x1Fu) << 8);
-            break;
-        case PZX_SPI_REG_TRANS_LEN:
-            val = s->trans_len;
-            break;
-        case PZX_SPI_REG_TRANS_COUNT:
-            val = s->trans_count;
-            break;
         case PZX_SPI_REG_PERIPH_ID:
             val = PZX_SPI_PERIPH_ID_VAL;
-            break;
-        case PZX_SPI_REG_VERSION:
-            val = PZX_SPI_VERSION_VAL;
-            break;
-
-        /* Interrupt / DMA / TRANS_CTRL are reserved or self-clearing: read 0 */
-        case PZX_SPI_REG_INT_STATUS:
-        case PZX_SPI_REG_INT_ENABLE:
-        case PZX_SPI_REG_INT_THRESHOLD:
-        case PZX_SPI_REG_DMA_CTRL:
-        case PZX_SPI_REG_DMA_STATUS:
-        case PZX_SPI_REG_TRANS_CTRL:
-            val = 0;
             break;
 
         default:
@@ -327,57 +344,42 @@ static void pzx_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned si
     switch (addr)
     {
         case PZX_SPI_REG_CTRL:
-            s->ctrl = (v & PZX_SPI_CTRL_RW_MASK) | PZX_SPI_CTRL_MASTER;
+            s->ctrl = v & PZX_SPI_CTRL_CFG_MASK;
+            if (v & PZX_SPI_CTRL_MOSIFIFO_CLR)
+            {
+                s->mosi_head = 0;
+                s->mosi_len = 0;
+            }
+            if (v & PZX_SPI_CTRL_MISOFIFO_CLR)
+            {
+                s->miso_head = 0;
+                s->miso_len = 0;
+            }
+            pzx_spi_engine_run(s);
             break;
 
         case PZX_SPI_REG_CLKDIV:
-            s->clkdiv = v & 0xFFFFu;
+            s->clkdiv = v & 0xffffu;
             break;
 
         case PZX_SPI_REG_CS_CTRL:
             s->cs_ctrl = v & PZX_SPI_CS_CTRL_MASK;
             pzx_spi_drive_cs(s);
+            pzx_spi_engine_run(s);
             break;
 
-        case PZX_SPI_REG_TXDATA:
-            if (!pzx_spi_tx_push(s, (uint8_t)(v & 0xFFu)))
+        case PZX_SPI_REG_MOSIDATA:
+            if (!pzx_spi_mosi_push(s, (uint8_t)(v & 0xffu)))
             {
-                qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: TXDATA write while TX FIFO full (dropped)\n");
+                qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MOSIDATA write while MOSI FIFO full (dropped)\n");
+                break;
             }
             pzx_spi_engine_run(s);
             break;
 
-        case PZX_SPI_REG_TRANS_LEN:
-            s->trans_len = v & 0xFFFFu;
-            break;
-
-        case PZX_SPI_REG_TRANS_CTRL:
-            if (v & PZX_SPI_TRANS_ABORT)
-            {
-                s->busy = false;
-                break;
-            }
-            if (v & PZX_SPI_TRANS_START)
-            {
-                if (!s->busy && (s->ctrl & PZX_SPI_CTRL_ENABLE) &&
-                    s->trans_len > 0 && (s->fifo_ctrl & PZX_SPI_FIFO_ENABLE))
-                {
-                    s->trans_count = 0;
-                    s->trans_done = false;
-                    s->busy = true;
-                    pzx_spi_engine_run(s);
-                }
-            }
-            break;
-
-        /* Interrupt / DMA registers are not implemented: ignore writes */
-        case PZX_SPI_REG_INT_STATUS:
-        case PZX_SPI_REG_INT_ENABLE:
-        case PZX_SPI_REG_INT_THRESHOLD:
-        case PZX_SPI_REG_DMA_CTRL:
-        case PZX_SPI_REG_DMA_STATUS:
-            break;
-
+        case PZX_SPI_REG_STATUS:
+        case PZX_SPI_REG_MISODATA:
+        case PZX_SPI_REG_PERIPH_ID:
         default:
             qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: invalid write at offset 0x%" PRIx64 " (val 0x%" PRIx64 ")\n",
                           (uint64_t)addr, (uint64_t)value);
@@ -388,7 +390,7 @@ static void pzx_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned si
 static const MemoryRegionOps pzx_spi_ops = {
     .read = pzx_spi_read,
     .write = pzx_spi_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
+    .endianness = DEVICE_NATIVE_ENDIAN,
     .valid = {
         .min_access_size = 4,
         .max_access_size = 4,
@@ -406,14 +408,15 @@ static void pzx_spi_reset(DeviceState *dev)
     PzxSpiState *s = PZX_SPI(dev);
 
     s->ctrl = PZX_SPI_CTRL_INITIAL;
-    s->status = PZX_SPI_STAT_INITIAL;
     s->clkdiv = 0x4;    // unused data/register
     s->cs_ctrl = 0x0;
 
     memset(s->mosi_fifo, 0, sizeof(s->mosi_fifo));
     memset(s->miso_fifo, 0, sizeof(s->miso_fifo));
-    s->mosi_fifo_head = s->mosi_fifo_len = 0;
-    s->miso_fifo_head = s->miso_fifo_len = 0;
+    s->mosi_head = s->mosi_len = 0;
+    s->miso_head = s->miso_len = 0;
+
+    pzx_spi_drive_cs(s);
 }
 
 static void pzx_spi_init(Object *obj)
@@ -676,7 +679,7 @@ static void pzx_machine_init(MachineState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(spi0), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(spi0), 0, pzx_memmap[ID_SPI0].base);
 
-    DeviceState *net_dev = qdev_new("virtio-mmio");
+    DeviceState *net_dev = qdev_new(TYPE_VIRTIO_MMIO);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(net_dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(net_dev), 0, pzx_memmap[ID_VIRTIO_NET].base);
     sysbus_connect_irq(SYS_BUS_DEVICE(net_dev), 0, qdev_get_gpio_in(state->gic, IRQ_VIRTIO_NET));
