@@ -59,7 +59,6 @@
 #define PZX_SPI_CS_POLARITY		BIT(5)
 
 #define PZX_SPI_NUM_CS			4
-#define PZX_SPI_PERIPH_ID		0x58535049	/* 'XSPI' */
 #define PZX_SPI_DUMMY_BYTE		0xff
 #define PZX_SPI_DEFAULT_CLK_HZ	24000000
 #define PZX_SPI_MAX_CLKDIV		0xffff
@@ -72,6 +71,7 @@ struct pzx_spi {
 	struct clk *clk;
 	unsigned long clk_rate;
 	u32 clkdiv;
+	u32 devid;
 };
 
 static inline u32 pzx_spi_read(struct pzx_spi *priv, u32 reg)
@@ -195,7 +195,7 @@ static int pzx_spi_transfer_one(struct spi_controller *ctlr,
 			rx_buf[i] = rx;
 	}
 
-	return 1;	/* transfer done, no need to call spi_finalize_current_transfer() */
+	return 0;	/* transfer done, no need to call spi_finalize_current_transfer() */
 }
 
 static int pzx_spi_probe(struct platform_device *pdev)
@@ -203,7 +203,6 @@ static int pzx_spi_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct spi_controller *ctlr;
 	struct pzx_spi *priv;
-	u32 id;
 	int ret;
 
 	ctlr = devm_spi_alloc_host(dev, sizeof(*priv));
@@ -218,11 +217,7 @@ static int pzx_spi_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(priv->base),
 				     "failed to map registers\n");
 
-	id = pzx_spi_read(priv, PZX_SPI_REG_PERIPH_ID);
-	if (id != PZX_SPI_PERIPH_ID)
-		return dev_err_probe(dev, -ENODEV,
-				     "unexpected PERIPH_ID 0x%08x (expected 0x%08x)\n",
-				     id, PZX_SPI_PERIPH_ID);
+	priv->devid = pzx_spi_read(priv, PZX_SPI_REG_PERIPH_ID);
 
 	priv->clk = devm_clk_get_optional_enabled(dev, NULL);
 	if (IS_ERR(priv->clk))
@@ -254,8 +249,8 @@ static int pzx_spi_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register SPI controller\n");
 
-	dev_info(dev, "registered, peripheral clock %lu Hz, %d chip selects\n",
-		 priv->clk_rate, PZX_SPI_NUM_CS);
+	dev_info(dev, "spi controller registered, clock %lu Hz, %d chip selects, id 0x%x\n",
+		 priv->clk_rate, PZX_SPI_NUM_CS, priv->devid);
 
 	return 0;
 }

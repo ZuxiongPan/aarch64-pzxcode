@@ -28,12 +28,17 @@
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "net/net.h"
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 /************************************************************
 --------------------- Sysctl Device -------------------------
 ************************************************************/
 #define TYPE_PZX_SYSCTL "pzx-sysctl"
 OBJECT_DECLARE_SIMPLE_TYPE(PzxSysctlState, PZX_SYSCTL)
+
+#define SYSCTL_REG_REBOOT 0x000
 
 struct PzxSysctlState {
     SysBusDevice parent;
@@ -42,14 +47,23 @@ struct PzxSysctlState {
 
 static uint64_t pzx_sysctl_read(void *opaque, hwaddr addr, unsigned size)
 {
-    return 0xffffffffffffffff;
+    uint64_t ret = 0xffffffff;
+
+    switch (addr)
+    {
+        case SYSCTL_REG_REBOOT:
+        default:
+            break;
+    }
+
+    return ret;
 }
 
 static void pzx_sysctl_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     switch (addr)
     {
-        case 0x0:
+        case SYSCTL_REG_REBOOT:
             // whatever value is written to this register, we just reset the system
             qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
             break;
@@ -64,6 +78,16 @@ static const MemoryRegionOps pzx_sysctl_ops = {
     .read = pzx_sysctl_read,
     .write = pzx_sysctl_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
 };
 
 static void pzx_sysctl_init(Object *obj)
@@ -88,13 +112,13 @@ static const TypeInfo pzx_sysctl_type_info = {
 ************************************************************/
 #define PZX_SPI_FIFO_SIZE       16
 #define PZX_SPI_NUM_CS          4
-#define PZX_SPI_PERIPH_ID_VAL   0x58535049u // 'XSPI'
+#define PZX_SPI_PERIPH_ID_VAL   0x7a783031u // 'zx01'
 
 /* Register offsets */
 #define PZX_SPI_REG_CTRL          0x000
 #define PZX_SPI_REG_STATUS        0x004
 #define PZX_SPI_REG_CLKDIV        0x008
-#define PZX_SPI_REG_CS_CTRL       0x00C
+#define PZX_SPI_REG_CS_CTRL       0x00c
 #define PZX_SPI_REG_MOSIDATA      0x010
 #define PZX_SPI_REG_MISODATA      0x014
 #define PZX_SPI_REG_PERIPH_ID     0x018
@@ -149,7 +173,7 @@ typedef struct PzxSpiState {
 OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiState, PZX_SPI)
 
 /* ENFIFO=1: 16-byte FIFO; ENFIFO=0: falls back to a single-byte holding register */
-static uint32_t pzx_spi_fifo_depth(PzxSpiState *s)
+static inline uint32_t pzx_spi_fifo_depth(PzxSpiState *s)
 {
     return (s->ctrl & PZX_SPI_CTRL_ENFIFO) ? PZX_SPI_FIFO_SIZE : 1;
 }
@@ -203,36 +227,37 @@ static bool pzx_spi_miso_pop(PzxSpiState *s, uint8_t *val)
 static uint32_t pzx_spi_get_status(PzxSpiState *s)
 {
     uint32_t depth = pzx_spi_fifo_depth(s);
-    uint32_t st = 0;
+    uint32_t stat = 0;
 
     if (s->mosi_len > 0)
     {
-        st |= PZX_SPI_STAT_MOSI_BUSY;
+        stat |= PZX_SPI_STAT_MOSI_BUSY;
     }
     if (s->mosi_len < depth)
     {
-        st |= PZX_SPI_STAT_MOSI_READY;
+        stat |= PZX_SPI_STAT_MOSI_READY;
     }
     if (s->mosi_len >= depth)
     {
-        st |= PZX_SPI_STAT_MOSI_FULL;
+        stat |= PZX_SPI_STAT_MOSI_FULL;
     }
     if (s->miso_len > 0)
     {
-        st |= PZX_SPI_STAT_MISO_BUSY;
+        stat |= PZX_SPI_STAT_MISO_BUSY;
     }
     if (s->miso_len < depth)
     {
-        st |= PZX_SPI_STAT_MISO_READY;
+        stat |= PZX_SPI_STAT_MISO_READY;
     }
     if (s->miso_len >= depth)
     {
-        st |= PZX_SPI_STAT_MISO_FULL;
+        stat |= PZX_SPI_STAT_MISO_FULL;
     }
-    return st;
+
+    return stat;
 }
 
-static bool pzx_spi_cs_selected(PzxSpiState *s)
+static inline bool pzx_spi_cs_valid(PzxSpiState *s)
 {
     return !!(s->cs_ctrl & PZX_SPI_CS_ENABLE) &&
            ((s->cs_ctrl & PZX_SPI_CS_ADDR_MASK) < PZX_SPI_NUM_CS);
@@ -243,14 +268,13 @@ static void pzx_spi_drive_cs(PzxSpiState *s)
     uint32_t addr = s->cs_ctrl & PZX_SPI_CS_ADDR_MASK;
     bool enable = !!(s->cs_ctrl & PZX_SPI_CS_ENABLE);
     bool active_high = !!(s->cs_ctrl & PZX_SPI_CS_POLARITY);
-    uint32_t i;
 
     if (!s->ssi)
     {
         return;
     }
 
-    for (i = 0; i < PZX_SPI_NUM_CS; i++)
+    for (int i = 0; i < PZX_SPI_NUM_CS; i++)
     {
         DeviceState *slave = ssi_get_cs(s->ssi, i);
         bool asserted = enable && (i == addr);
@@ -270,21 +294,18 @@ static void pzx_spi_drive_cs(PzxSpiState *s)
 
 static void pzx_spi_engine_run(PzxSpiState *s)
 {
-    uint32_t depth;
-
-    if (!s->ssi || !(s->ctrl & PZX_SPI_CTRL_ENABLE) || !pzx_spi_cs_selected(s))
+    if (!s->ssi || !(s->ctrl & PZX_SPI_CTRL_ENABLE) || !pzx_spi_cs_valid(s))
     {
         return;
     }
 
-    depth = pzx_spi_fifo_depth(s);
+    uint32_t depth = pzx_spi_fifo_depth(s);
     while (s->mosi_len > 0 && s->miso_len < depth)
     {
         uint8_t tx = 0;
-        uint8_t rx;
 
         pzx_spi_mosi_pop(s, &tx);
-        rx = (uint8_t)(ssi_transfer(s->ssi, tx) & 0xffu);
+        uint8_t rx = (uint8_t)(ssi_transfer(s->ssi, tx) & 0xffu);
         pzx_spi_miso_push(s, rx);
     }
 }
@@ -390,7 +411,7 @@ static void pzx_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned si
 static const MemoryRegionOps pzx_spi_ops = {
     .read = pzx_spi_read,
     .write = pzx_spi_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
+    .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
         .min_access_size = 4,
         .max_access_size = 4,
@@ -445,6 +466,344 @@ static const TypeInfo pzx_spi_type_info = {
     .instance_size = sizeof(PzxSpiState),
     .instance_init = pzx_spi_init,
     .class_init = pzx_spi_class_init,
+};
+
+/************************************************************
+------------------ Spi-Slave(CS0) Device --------------------
+************************************************************/
+
+#define TYPE_PZX_SPI_SLAVE_TEST "pzx-spi-slave-test"
+OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiSlaveTestState, PZX_SPI_SLAVE_TEST)
+
+/*
+ * Spi-Slave(CS0) test device.
+ *
+ * Besides speaking SPI on CS0, the device is a Unix stream socket *server*
+ * (default /tmp/spi_test.sock, overridable with SPI_TEST_SOCK_PATH) and
+ * py-devices/spi_test.py is its *client*.  The data stream carries raw bytes
+ * without any header: whenever 4 MOSI bytes have been collected they are
+ * sent to the client, and the 4 bytes the client sends back (the bitwise
+ * inverse of the request) are returned on MISO.
+ *
+ * The server socket is created when the device is realized and accept() is
+ * only attempted (non-blocking) when a byte is transferred, so QEMU starts
+ * without waiting for the client; when no client is connected, MOSI bytes
+ * are dropped and MISO returns 0x00.
+ */
+#define PZX_SPI_TEST_SOCK_ENV        "SPI_TEST_SOCK_PATH"
+#define PZX_SPI_TEST_SOCK_DEFAULT    "/tmp/spi_test.sock"
+#define PZX_SPI_TEST_BLOCK_SIZE      4
+#define PZX_SPI_TEST_IO_TIMEOUT_MS   500
+
+struct PzxSpiSlaveTestState {
+    SSIPeripheral parent_obj;
+
+    int listen_fd;      /* listening socket, -1 when not available */
+    int client_fd;      /* connected client, -1 when none */
+    char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+
+    uint8_t tx_block[PZX_SPI_TEST_BLOCK_SIZE];  /* MOSI bytes being collected */
+    uint32_t tx_cnt;
+    uint8_t rx_block[PZX_SPI_TEST_BLOCK_SIZE];  /* MISO bytes waiting to be returned */
+    uint32_t rx_pos;
+    uint32_t rx_cnt;
+};
+
+static void pzx_spi_test_set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+static void pzx_spi_test_reset_link(PzxSpiSlaveTestState *s)
+{
+    s->tx_cnt = 0;
+    s->rx_pos = 0;
+    s->rx_cnt = 0;
+}
+
+static void pzx_spi_test_close_client(PzxSpiSlaveTestState *s)
+{
+    if (s->client_fd >= 0) {
+        close(s->client_fd);
+        s->client_fd = -1;
+        info_report("pzx-spi-slave-test: client disconnected");
+    }
+    pzx_spi_test_reset_link(s);
+}
+
+/* Drop a client that has already closed its end, so a new one can connect. */
+static void pzx_spi_test_check_client(PzxSpiSlaveTestState *s)
+{
+    uint8_t unused;
+    ssize_t n;
+
+    if (s->client_fd < 0) {
+        return;
+    }
+    n = recv(s->client_fd, &unused, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                   errno != EINTR)) {
+        pzx_spi_test_close_client(s);
+    }
+}
+
+/* Non-blocking accept: returns immediately when no client is waiting. */
+static void pzx_spi_test_try_accept(PzxSpiSlaveTestState *s)
+{
+    int fd;
+
+    if (s->client_fd >= 0 || s->listen_fd < 0) {
+        return;
+    }
+
+    fd = accept(s->listen_fd, NULL, NULL);
+    if (fd < 0) {
+        return;     /* EAGAIN: no client yet, the VM keeps running */
+    }
+
+    pzx_spi_test_set_nonblock(fd);
+    s->client_fd = fd;
+    pzx_spi_test_reset_link(s);
+    info_report("pzx-spi-slave-test: client connected on %s", s->sock_path);
+}
+
+/* Wait until @fd is ready for @events or the deadline expires. */
+static bool pzx_spi_test_wait(int fd, short events, int64_t deadline_ms)
+{
+    for (;;) {
+        struct pollfd pfd = { .fd = fd, .events = events };
+        int64_t remain_ms = deadline_ms - qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        int rc;
+
+        if (remain_ms <= 0) {
+            return false;
+        }
+        rc = poll(&pfd, 1, (int)MIN(remain_ms, INT_MAX));
+        if (rc > 0) {
+            return true;
+        }
+        if (rc == 0 || errno != EINTR) {
+            return false;
+        }
+    }
+}
+
+static bool pzx_spi_test_send_all(PzxSpiSlaveTestState *s, const uint8_t *buf, size_t len)
+{
+    size_t sent = 0;
+    int64_t deadline_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                          PZX_SPI_TEST_IO_TIMEOUT_MS;
+
+    while (sent < len) {
+        ssize_t n = send(s->client_fd, buf + sent, len - sent, MSG_NOSIGNAL);
+
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!pzx_spi_test_wait(s->client_fd, POLLOUT, deadline_ms)) {
+                return false;
+            }
+            continue;
+        }
+        return false;   /* EPIPE / ECONNRESET / ... */
+    }
+    return true;
+}
+
+static bool pzx_spi_test_recv_all(PzxSpiSlaveTestState *s, uint8_t *buf, size_t len)
+{
+    size_t got = 0;
+    int64_t deadline_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                          PZX_SPI_TEST_IO_TIMEOUT_MS;
+
+    while (got < len) {
+        ssize_t n = recv(s->client_fd, buf + got, len - got, 0);
+
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) {
+            return false;   /* client closed the connection */
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (!pzx_spi_test_wait(s->client_fd, POLLIN, deadline_ms)) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Send one block of 4 MOSI bytes and wait for the client's 4 reply bytes.
+ * On any failure (timeout, broken pipe, ...) the connection is dropped and
+ * the link state reset, so the next block starts block-aligned again.
+ */
+static bool pzx_spi_test_xfer_block(PzxSpiSlaveTestState *s)
+{
+    uint8_t reply[PZX_SPI_TEST_BLOCK_SIZE];
+
+    if (!pzx_spi_test_send_all(s, s->tx_block, sizeof(s->tx_block)) ||
+        !pzx_spi_test_recv_all(s, reply, sizeof(reply))) {
+        pzx_spi_test_close_client(s);
+        return false;
+    }
+
+    memcpy(s->rx_block, reply, sizeof(reply));
+    s->rx_pos = 0;
+    s->rx_cnt = sizeof(reply);
+    return true;
+}
+
+/*
+ * Full-duplex single byte transfer.
+ *
+ * The client only answers after it has received a whole block of 4 bytes,
+ * so no reply exists before the 4th MOSI byte of a block has been clocked
+ * in.  MOSI bytes are therefore collected in tx_block; once it is full the
+ * block is sent to the client and its 4 inverted bytes are queued in
+ * rx_block.  Every call returns the next queued MISO byte (or 0x00 while
+ * nothing is queued yet), so in streaming terms MISO is the inverted MOSI
+ * stream delayed by 3 bytes: MISOn = ~MOSI(n-3) for n > 3, and the first 3
+ * bytes return 0x00.
+ */
+static uint32_t pzx_spi_slave_test_transfer(SSIPeripheral *dev, uint32_t val)
+{
+    PzxSpiSlaveTestState *s = PZX_SPI_SLAVE_TEST(dev);
+    uint8_t byte = (uint8_t)(val & 0xffu);
+
+    pzx_spi_test_check_client(s);
+    pzx_spi_test_try_accept(s);
+
+    if (s->client_fd < 0) {
+        pzx_spi_test_reset_link(s);
+        return 0;
+    }
+
+    s->tx_block[s->tx_cnt++] = byte;
+    if (s->tx_cnt == PZX_SPI_TEST_BLOCK_SIZE) {
+        s->tx_cnt = 0;
+        pzx_spi_test_xfer_block(s);
+    }
+
+    if (s->rx_pos < s->rx_cnt) {
+        return s->rx_block[s->rx_pos++];
+    }
+    return 0;
+}
+
+static void pzx_spi_slave_test_realize(SSIPeripheral *dev, Error **errp)
+{
+    PzxSpiSlaveTestState *s = PZX_SPI_SLAVE_TEST(dev);
+    const char *path = getenv(PZX_SPI_TEST_SOCK_ENV);
+    struct sockaddr_un addr;
+    int fd;
+
+    s->listen_fd = -1;
+    s->client_fd = -1;
+    s->sock_path[0] = '\0';
+    pzx_spi_test_reset_link(s);
+
+    if (!path || !*path) {
+        path = PZX_SPI_TEST_SOCK_DEFAULT;
+    }
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        info_report("pzx-spi-slave-test: socket path too long: %s", path);
+        return;
+    }
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        info_report("pzx-spi-slave-test: socket() failed: %s", strerror(errno));
+        return;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    unlink(path);   /* drop a stale socket left behind by a previous run */
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        info_report("pzx-spi-slave-test: bind(%s) failed: %s", path, strerror(errno));
+        close(fd);
+        return;
+    }
+    if (listen(fd, 1) < 0) {
+        info_report("pzx-spi-slave-test: listen(%s) failed: %s", path, strerror(errno));
+        close(fd);
+        return;
+    }
+
+    pzx_spi_test_set_nonblock(fd);
+    s->listen_fd = fd;
+    snprintf(s->sock_path, sizeof(s->sock_path), "%s", path);
+    info_report("pzx-spi-slave-test: listening on %s", path);
+}
+
+static void pzx_spi_slave_test_unrealize(DeviceState *dev)
+{
+    PzxSpiSlaveTestState *s = PZX_SPI_SLAVE_TEST(dev);
+
+    pzx_spi_test_close_client(s);
+    if (s->listen_fd >= 0) {
+        close(s->listen_fd);
+        s->listen_fd = -1;
+    }
+    if (s->sock_path[0]) {
+        unlink(s->sock_path);
+    }
+}
+
+/*
+ * Called by the SSI core whenever the CS pin level changes.  With
+ * cs_polarity = SSI_CS_LOW the argument is true when the pin goes high,
+ * i.e. when the slave is deselected: drop any partially collected MOSI
+ * block and unread MISO bytes so every SPI transaction starts aligned to
+ * a fresh 4-byte block (this also keeps re-runs of a test script clean).
+ */
+static int pzx_spi_slave_test_set_cs(SSIPeripheral *dev, bool select)
+{
+    PzxSpiSlaveTestState *s = PZX_SPI_SLAVE_TEST(dev);
+
+    if (select) {
+        pzx_spi_test_reset_link(s);
+    }
+    return 0;
+}
+
+static void pzx_spi_slave_test_class_init(ObjectClass *oc, const void *data)
+{
+    SSIPeripheralClass *ssc = SSI_PERIPHERAL_CLASS(oc);
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    ssc->realize = pzx_spi_slave_test_realize;
+    ssc->transfer = pzx_spi_slave_test_transfer;
+    ssc->set_cs = pzx_spi_slave_test_set_cs;
+    /* CS0 is active low: selected when the controller drives CS to low level. */
+    ssc->cs_polarity = SSI_CS_LOW;
+    dc->unrealize = pzx_spi_slave_test_unrealize;
+}
+
+static const TypeInfo pzx_spi_slave_test_type_info = {
+    .name = TYPE_PZX_SPI_SLAVE_TEST,
+    .parent = TYPE_SSI_PERIPHERAL,
+    .instance_size = sizeof(PzxSpiSlaveTestState),
+    .class_init = pzx_spi_slave_test_class_init,
 };
 
 /************************************************************
@@ -679,6 +1038,12 @@ static void pzx_machine_init(MachineState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(spi0), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(spi0), 0, pzx_memmap[ID_SPI0].base);
 
+    /* attach the test spi slave on CS0 (the "cs" property defaults to 0) */
+    DeviceState *spi_slave = qdev_new(TYPE_PZX_SPI_SLAVE_TEST);
+    ssi_realize_and_unref(spi_slave,
+                          (SSIBus *)qdev_get_child_bus(spi0, "ssi"),
+                          &error_fatal);
+
     DeviceState *net_dev = qdev_new(TYPE_VIRTIO_MMIO);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(net_dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(net_dev), 0, pzx_memmap[ID_VIRTIO_NET].base);
@@ -742,6 +1107,7 @@ static void pzx_machine_register_type(void)
 {
     type_register_static(&pzx_sysctl_type_info);
     type_register_static(&pzx_spi_type_info);
+    type_register_static(&pzx_spi_slave_test_type_info);
     type_register_static(&pzx_machine_type_info);
 }
 type_init(pzx_machine_register_type)
