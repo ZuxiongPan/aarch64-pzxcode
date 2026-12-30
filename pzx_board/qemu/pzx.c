@@ -111,6 +111,8 @@ static const TypeInfo pzx_sysctl_type_info = {
 ----------------- Spi-Controller Device ---------------------
 ************************************************************/
 #define PZX_SPI_FIFO_SIZE       16
+#define PZX_SPI_DATA_MAX_BYTES  4
+#define PZX_SPI_XFER_LEN_MASK   0xffffu
 #define PZX_SPI_NUM_CS          4
 #define PZX_SPI_PERIPH_ID_VAL   0x7a783031u // 'zx01'
 
@@ -121,7 +123,8 @@ static const TypeInfo pzx_sysctl_type_info = {
 #define PZX_SPI_REG_CS_CTRL       0x00c
 #define PZX_SPI_REG_MOSIDATA      0x010
 #define PZX_SPI_REG_MISODATA      0x014
-#define PZX_SPI_REG_PERIPH_ID     0x018
+#define PZX_SPI_REG_TRANSFER_LEN  0x020
+#define PZX_SPI_REG_PERIPH_ID     0x040
 
 #define PZX_SPI_CTRL_ENABLE        (1u << 0)
 #define PZX_SPI_CTRL_ENFIFO        (1u << 1)
@@ -161,6 +164,10 @@ typedef struct PzxSpiState {
     uint32_t ctrl;
     uint32_t clkdiv;
     uint32_t cs_ctrl;
+    uint32_t transfer_len;  /* 0: legacy 1-byte-per-write mode; else bytes per transfer */
+    uint32_t tx_loaded;     /* MOSI bytes accepted through MOSIDATA */
+    uint32_t bytes_done;    /* bytes clocked out by the SPI engine */
+    uint32_t rx_taken;      /* MISO bytes returned through MISODATA */
     uint8_t mosi_fifo[PZX_SPI_FIFO_SIZE];
     uint8_t miso_fifo[PZX_SPI_FIFO_SIZE];
     uint32_t mosi_head;
@@ -176,6 +183,50 @@ OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiState, PZX_SPI)
 static inline uint32_t pzx_spi_fifo_depth(PzxSpiState *s)
 {
     return (s->ctrl & PZX_SPI_CTRL_ENFIFO) ? PZX_SPI_FIFO_SIZE : 1;
+}
+
+/* Bytes moved by one MOSIDATA write or MISODATA read: up to 4 bytes when
+ * the FIFO is enabled, otherwise the single-byte holding register. */
+static inline uint32_t pzx_spi_data_bytes(PzxSpiState *s)
+{
+    return (s->ctrl & PZX_SPI_CTRL_ENFIFO) ? PZX_SPI_DATA_MAX_BYTES : 1;
+}
+
+/* Current accepted values: powers of two up to the FIFO size (1/2/4/8/16).
+ * The transfer counters themselves are length-agnostic, so expanding the
+ * supported range later only requires relaxing this validation. */
+static bool pzx_spi_transfer_len_valid(uint32_t len)
+{
+    return len > 0 && len <= PZX_SPI_FIFO_SIZE && (len & (len - 1)) == 0;
+}
+
+static void pzx_spi_xfer_reset(PzxSpiState *s)
+{
+    s->transfer_len = 0;
+    s->tx_loaded = 0;
+    s->bytes_done = 0;
+    s->rx_taken = 0;
+}
+
+static bool pzx_spi_xfer_idle(PzxSpiState *s)
+{
+    bool untouched;
+    bool drained;
+
+    if (s->mosi_len || s->miso_len)
+    {
+        return false;
+    }
+    if (s->transfer_len == 0)
+    {
+        return true;
+    }
+
+    untouched = s->tx_loaded == 0 && s->bytes_done == 0 && s->rx_taken == 0;
+    drained = s->tx_loaded == s->transfer_len &&
+              s->bytes_done == s->transfer_len &&
+              s->rx_taken == s->transfer_len;
+    return untouched || drained;
 }
 
 static bool pzx_spi_mosi_push(PzxSpiState *s, uint8_t val)
@@ -304,9 +355,17 @@ static void pzx_spi_engine_run(PzxSpiState *s)
     {
         uint8_t tx = 0;
 
+        if (s->transfer_len && s->bytes_done >= s->transfer_len)
+        {
+            break;
+        }
         pzx_spi_mosi_pop(s, &tx);
         uint8_t rx = (uint8_t)(ssi_transfer(s->ssi, tx) & 0xffu);
         pzx_spi_miso_push(s, rx);
+        if (s->transfer_len)
+        {
+            s->bytes_done++;
+        }
     }
 }
 
@@ -331,19 +390,52 @@ static uint64_t pzx_spi_read(void *opaque, hwaddr addr, unsigned size)
             break;
         case PZX_SPI_REG_MISODATA:
         {
-            uint8_t byte = 0;
+            uint32_t cnt;
 
-            if (pzx_spi_miso_pop(s, &byte))
+            if (s->transfer_len == 0)
             {
-                val = byte;
-                pzx_spi_engine_run(s);  /* a MISO slot was freed: resume stalled transfers */
+                uint8_t byte = 0;
+
+                if (pzx_spi_miso_pop(s, &byte))
+                {
+                    val = byte;
+                    pzx_spi_engine_run(s);  /* a MISO slot was freed: resume stalled transfers */
+                }
+                else
+                {
+                    qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MISODATA read while MISO FIFO empty\n");
+                }
+                break;
             }
-            else
+
+            if (s->rx_taken >= s->transfer_len)
             {
-                qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MISODATA read while MISO FIFO empty\n");
+                qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MISODATA read after all transfer bytes were read\n");
+                break;
             }
+
+            cnt = MIN(pzx_spi_data_bytes(s), s->transfer_len - s->rx_taken);
+            if (s->miso_len < cnt)
+            {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "pzx-spi: MISODATA read needs %u byte(s), only %u in MISO FIFO\n",
+                              cnt, s->miso_len);
+                break;
+            }
+            for (uint32_t i = 0; i < cnt; i++)
+            {
+                uint8_t byte = 0;
+
+                pzx_spi_miso_pop(s, &byte);
+                val |= (uint64_t)byte << (8 * i);
+            }
+            s->rx_taken += cnt;
+            pzx_spi_engine_run(s);  /* reading freed MISO slots: resume clocking */
             break;
         }
+        case PZX_SPI_REG_TRANSFER_LEN:
+            val = s->transfer_len - s->bytes_done;
+            break;
         case PZX_SPI_REG_PERIPH_ID:
             val = PZX_SPI_PERIPH_ID_VAL;
             break;
@@ -365,6 +457,24 @@ static void pzx_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned si
     switch (addr)
     {
         case PZX_SPI_REG_CTRL:
+        {
+            bool any_clear = (v & (PZX_SPI_CTRL_MOSIFIFO_CLR | PZX_SPI_CTRL_MISOFIFO_CLR)) != 0;
+            bool enfifo_change = ((v ^ s->ctrl) & PZX_SPI_CTRL_ENFIFO) != 0;
+
+            if (enfifo_change)
+            {
+                uint32_t mosi_after = (v & PZX_SPI_CTRL_MOSIFIFO_CLR) ? 0 : s->mosi_len;
+                uint32_t miso_after = (v & PZX_SPI_CTRL_MISOFIFO_CLR) ? 0 : s->miso_len;
+
+                if (mosi_after || miso_after ||
+                    (!any_clear && !pzx_spi_xfer_idle(s)))
+                {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "pzx-spi: cannot change ENFIFO with queued data or active transfer\n");
+                    break;
+                }
+            }
+
             s->ctrl = v & PZX_SPI_CTRL_CFG_MASK;
             if (v & PZX_SPI_CTRL_MOSIFIFO_CLR)
             {
@@ -376,8 +486,14 @@ static void pzx_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned si
                 s->miso_head = 0;
                 s->miso_len = 0;
             }
+            if (any_clear)
+            {
+                /* Flushing a FIFO aborts any counted transfer using the old contents. */
+                pzx_spi_xfer_reset(s);
+            }
             pzx_spi_engine_run(s);
             break;
+        }
 
         case PZX_SPI_REG_CLKDIV:
             s->clkdiv = v & 0xffffu;
@@ -390,12 +506,60 @@ static void pzx_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned si
             break;
 
         case PZX_SPI_REG_MOSIDATA:
-            if (!pzx_spi_mosi_push(s, (uint8_t)(v & 0xffu)))
+        {
+            uint32_t cnt;
+
+            if (s->transfer_len == 0)
+            {
+                if (!pzx_spi_mosi_push(s, (uint8_t)(v & 0xffu)))
+                {
+                    qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MOSIDATA write while MOSI FIFO full (dropped)\n");
+                    break;
+                }
+                pzx_spi_engine_run(s);
+                break;
+            }
+
+            if (s->tx_loaded >= s->transfer_len)
+            {
+                qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MOSIDATA write after all transfer bytes were loaded\n");
+                break;
+            }
+
+            cnt = MIN(pzx_spi_data_bytes(s), s->transfer_len - s->tx_loaded);
+            if (s->mosi_len + cnt > pzx_spi_fifo_depth(s))
             {
                 qemu_log_mask(LOG_GUEST_ERROR, "pzx-spi: MOSIDATA write while MOSI FIFO full (dropped)\n");
                 break;
             }
+            /* Least significant byte is transmitted first. */
+            for (uint32_t i = 0; i < cnt; i++)
+            {
+                pzx_spi_mosi_push(s, (uint8_t)((v >> (8 * i)) & 0xffu));
+            }
+            s->tx_loaded += cnt;
             pzx_spi_engine_run(s);
+            break;
+        }
+
+        case PZX_SPI_REG_TRANSFER_LEN:
+            v &= PZX_SPI_XFER_LEN_MASK;
+            if (!pzx_spi_transfer_len_valid(v))
+            {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "pzx-spi: unsupported TRANSFER_LEN %u (expected 1/2/4/8/16)\n", v);
+                break;
+            }
+            if (!pzx_spi_xfer_idle(s))
+            {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "pzx-spi: TRANSFER_LEN write while transfer active or FIFO not empty\n");
+                break;
+            }
+            s->transfer_len = v;
+            s->tx_loaded = 0;
+            s->bytes_done = 0;
+            s->rx_taken = 0;
             break;
 
         case PZX_SPI_REG_STATUS:
@@ -431,6 +595,7 @@ static void pzx_spi_reset(DeviceState *dev)
     s->ctrl = PZX_SPI_CTRL_INITIAL;
     s->clkdiv = 0x4;    // unused data/register
     s->cs_ctrl = 0x0;
+    pzx_spi_xfer_reset(s);
 
     memset(s->mosi_fifo, 0, sizeof(s->mosi_fifo));
     memset(s->miso_fifo, 0, sizeof(s->miso_fifo));

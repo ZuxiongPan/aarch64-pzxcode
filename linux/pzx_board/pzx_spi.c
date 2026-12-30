@@ -3,26 +3,31 @@
  * SPI controller driver for the PZX platform.
  *
  * The controller provides a 4 KiB register window, a 16-byte MOSI FIFO and
- * a 16-byte MISO FIFO, but no interrupt line.  Transfers are therefore done
- * by polling STATUS and moving one byte at a time through MOSIDATA/MISODATA.
+ * a 16-byte MISO FIFO, but no interrupt line.  TRANSFER_LEN configures the
+ * total number of bytes in one hardware transfer; MOSIDATA/MISODATA are
+ * 32-bit registers, so each transfer is moved in 4-byte (or smaller tail)
+ * accesses.  Since the supported transfer lengths are currently 1/2/4/8/16
+ * bytes, the driver splits a spi_transfer into those chunks.
  *
  * Since SPI is full duplex, every byte written to MOSIDATA produces one byte
  * in the MISO FIFO (read from MISODATA).  Receive-only transfers push a dummy
  * byte to generate clocks, and transmit-only transfers still drain MISODATA.
  *
  * Register map (32-bit accesses, little endian):
- *   0x000 CTRL       controller enable, FIFO enable, CPOL/CPHA, FIFO clear
- *   0x004 STATUS     MOSI/MISO FIFO busy/ready/full (read-only)
- *   0x008 CLKDIV     SCLK divider (SCLK = peripheral clock / CLKDIV)
- *   0x00c CS_CTRL    chip-select index, enable, polarity
- *   0x010 MOSIDATA   write: push a byte into the MOSI FIFO
- *   0x014 MISODATA   read:  pop a byte from the MISO FIFO
- *   0x018 PERIPH_ID  constant 0x58535049 ('XSPI')
+ *   0x000 CTRL         controller enable, FIFO enable, CPOL/CPHA, FIFO clear
+ *   0x004 STATUS       MOSI/MISO FIFO busy/ready/full (read-only)
+ *   0x008 CLKDIV       SCLK divider (SCLK = peripheral clock / CLKDIV)
+ *   0x00c CS_CTRL      chip-select index, enable, polarity
+ *   0x010 MOSIDATA     write: push up to 4 bytes into the MOSI FIFO
+ *   0x014 MISODATA     read:  pop up to 4 bytes from the MISO FIFO
+ *   0x020 TRANSFER_LEN total bytes in one transfer; reads remaining bytes
+ *   0x040 PERIPH_ID    constant 0x7a783031 ('zx01')
  */
 
 #include <linux/clk.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -33,9 +38,10 @@
 #define PZX_SPI_REG_STATUS		0x004
 #define PZX_SPI_REG_CLKDIV		0x008
 #define PZX_SPI_REG_CS_CTRL		0x00c
-#define PZX_SPI_REG_MOSIDATA	0x010
-#define PZX_SPI_REG_MISODATA	0x014
-#define PZX_SPI_REG_PERIPH_ID	0x018
+#define PZX_SPI_REG_MOSIDATA		0x010
+#define PZX_SPI_REG_MISODATA		0x014
+#define PZX_SPI_REG_TRANSFER_LEN	0x020
+#define PZX_SPI_REG_PERIPH_ID	0x040
 
 /* CTRL */
 #define PZX_SPI_CTRL_ENABLE		BIT(0)
@@ -60,6 +66,8 @@
 
 #define PZX_SPI_NUM_CS			4
 #define PZX_SPI_DUMMY_BYTE		0xff
+#define PZX_SPI_FIFO_SIZE		16
+#define PZX_SPI_DATA_BYTES		4
 #define PZX_SPI_DEFAULT_CLK_HZ	24000000
 #define PZX_SPI_MAX_CLKDIV		0xffff
 #define PZX_SPI_POLL_DELAY_US	10
@@ -98,6 +106,64 @@ static int pzx_spi_wait_status(struct pzx_spi *priv, u32 mask, u32 expected)
 				    mask, expected, status);
 
 	return ret;
+}
+
+static int pzx_spi_wait_xfer_done(struct pzx_spi *priv)
+{
+	u32 remaining;
+	int ret;
+
+	ret = readl_poll_timeout(priv->base + PZX_SPI_REG_TRANSFER_LEN,
+				 remaining, remaining == 0,
+				 PZX_SPI_POLL_DELAY_US, PZX_SPI_TIMEOUT_US);
+	if (ret)
+		dev_err_ratelimited(priv->dev,
+				    "timeout waiting for transfer completion (remaining %u)\n",
+				    remaining);
+
+	return ret;
+}
+
+/*
+ * Largest supported TRANSFER_LEN (1/2/4/8/16) that fits in @remaining.
+ * Greedy decomposition works because every supported length is a power of
+ * two and the FIFO can hold the largest one (16 bytes).
+ */
+static unsigned int pzx_spi_chunk_len(unsigned int remaining)
+{
+	unsigned int chunk = PZX_SPI_FIFO_SIZE;
+
+	while (chunk > remaining)
+		chunk >>= 1;
+
+	return chunk;
+}
+
+static u32 pzx_spi_pack_data(const u8 *tx_buf, unsigned int offset,
+			     unsigned int len)
+{
+	u32 val = 0;
+	unsigned int i;
+
+	for (i = 0; i < len; i++) {
+		u8 byte = tx_buf ? tx_buf[offset + i] : PZX_SPI_DUMMY_BYTE;
+
+		val |= (u32)byte << (8 * i);
+	}
+
+	return val;
+}
+
+static void pzx_spi_unpack_data(u8 *rx_buf, unsigned int offset,
+				unsigned int len, u32 val)
+{
+	unsigned int i;
+
+	if (!rx_buf)
+		return;
+
+	for (i = 0; i < len; i++)
+		rx_buf[offset + i] = (val >> (8 * i)) & 0xff;
 }
 
 /* Program CLKDIV for the requested SCLK and return the resulting rate. */
@@ -157,14 +223,61 @@ static int pzx_spi_prepare_message(struct spi_controller *ctlr,
 	return 0;
 }
 
+static int pzx_spi_transfer_chunk(struct pzx_spi *priv,
+				  struct spi_transfer *xfer,
+				  unsigned int offset, unsigned int len)
+{
+	const u8 *tx_buf = xfer->tx_buf;
+	u8 *rx_buf = xfer->rx_buf;
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	/* Arm one hardware transfer; the controller is idle between chunks. */
+	pzx_spi_write(priv, PZX_SPI_REG_TRANSFER_LEN, len);
+
+	/* Feed the MOSI FIFO, least significant byte first, up to 4 bytes/access. */
+	for (i = 0; i < len; i += PZX_SPI_DATA_BYTES) {
+		unsigned int n = min_t(unsigned int, PZX_SPI_DATA_BYTES,
+				       len - i);
+
+		ret = pzx_spi_wait_status(priv, PZX_SPI_STAT_MOSI_READY,
+					  PZX_SPI_STAT_MOSI_READY);
+		if (ret)
+			return ret;
+
+		val = pzx_spi_pack_data(tx_buf, offset + i, n);
+		pzx_spi_write(priv, PZX_SPI_REG_MOSIDATA, val);
+	}
+
+	/* Wait until all len bytes have been clocked out on MOSI. */
+	ret = pzx_spi_wait_xfer_done(priv);
+	if (ret)
+		return ret;
+
+	/* Drain the matching MISO bytes, up to 4 bytes/access. */
+	for (i = 0; i < len; i += PZX_SPI_DATA_BYTES) {
+		unsigned int n = min_t(unsigned int, PZX_SPI_DATA_BYTES,
+				       len - i);
+
+		ret = pzx_spi_wait_status(priv, PZX_SPI_STAT_MISO_BUSY,
+					  PZX_SPI_STAT_MISO_BUSY);
+		if (ret)
+			return ret;
+
+		val = pzx_spi_read(priv, PZX_SPI_REG_MISODATA);
+		pzx_spi_unpack_data(rx_buf, offset + i, n, val);
+	}
+
+	return 0;
+}
+
 static int pzx_spi_transfer_one(struct spi_controller *ctlr,
 				struct spi_device *spi,
 				struct spi_transfer *xfer)
 {
 	struct pzx_spi *priv = spi_controller_get_devdata(ctlr);
-	const u8 *tx_buf = xfer->tx_buf;
-	u8 *rx_buf = xfer->rx_buf;
-	unsigned int i;
+	unsigned int offset = 0;
 	u32 speed_hz;
 	int ret;
 
@@ -174,25 +287,14 @@ static int pzx_spi_transfer_one(struct spi_controller *ctlr,
 	speed_hz = xfer->speed_hz ? xfer->speed_hz : spi->max_speed_hz;
 	xfer->effective_speed_hz = pzx_spi_set_speed(priv, speed_hz);
 
-	for (i = 0; i < xfer->len; i++) {
-		u8 tx = tx_buf ? tx_buf[i] : PZX_SPI_DUMMY_BYTE;
-		u8 rx;
+	while (offset < xfer->len) {
+		unsigned int chunk = pzx_spi_chunk_len(xfer->len - offset);
 
-		ret = pzx_spi_wait_status(priv, PZX_SPI_STAT_MOSI_READY,
-					  PZX_SPI_STAT_MOSI_READY);
+		ret = pzx_spi_transfer_chunk(priv, xfer, offset, chunk);
 		if (ret)
 			return ret;
 
-		pzx_spi_write(priv, PZX_SPI_REG_MOSIDATA, tx);
-
-		ret = pzx_spi_wait_status(priv, PZX_SPI_STAT_MISO_BUSY,
-					  PZX_SPI_STAT_MISO_BUSY);
-		if (ret)
-			return ret;
-
-		rx = pzx_spi_read(priv, PZX_SPI_REG_MISODATA) & 0xff;
-		if (rx_buf)
-			rx_buf[i] = rx;
+		offset += chunk;
 	}
 
 	return 0;	/* transfer done, no need to call spi_finalize_current_transfer() */
